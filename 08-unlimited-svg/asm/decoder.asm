@@ -33,6 +33,13 @@ global _start
 %define E_DIMS 80
 %define E_OFF 96
 
+; UVT1 tokenizer header offsets
+%define T_VERSION 4
+%define T_NTOKENS 8
+%define T_OTOKOFF 28
+%define T_OTOKBLOB 32
+%define T_OTFLAGS 52
+
 section .rodata
 align 4
 dc_one:     dd 1.0
@@ -41,6 +48,10 @@ dc_tenth:   dd 0.1
 dc_neg2:    dd -2.0
 dc_eps20:   dd 1.0e-20
 dc_negbig:  dd -1.0e30
+dc_inv24:   dd 0x33800000        ; 2^-24 for uniform RNG
+svg_hdr_pat: db "<svg"
+svg_end_pat: db "</svg>"
+utf8_repl:  db 0xEF, 0xBF, 0xBD
 
 s_embed:    db "model.embed_tokens.weight", 0
 s_lmhead:   db "lm_head.weight", 0
@@ -81,7 +92,24 @@ m_missing:  db "decoder: missing tensor", 10, 0
 m_dtype:    db "decoder: unsupported weight dtype", 10, 0
 m_prompt:   db "decoder: bad prompt", 10, 0
 m_out:      db "decoder: cannot write output", 10, 0
-m_usage:    db "usage: decoder model.uvs prompt.bin out_logits.bin [max_new_tokens]", 10, 0
+m_tok:      db "decoder: bad UVT1 tokenizer file", 10, 0
+m_arg:      db "decoder: bad argument", 10, 0
+m_usage:    db "usage: decoder model.uvs prompt.bin out.bin [max_new_tokens] [--max-new N]", 10
+            db "       [--temperature T] [--top-p P] [--no-repeat-ngram N] [--seed S] [--greedy]", 10
+            db "       [--tok tokenizer.uvt --text out.txt] [--svg out.svg] [--skip-special]", 10, 0
+
+s_o_maxnew: db "--max-new", 0
+s_o_temp:   db "--temperature", 0
+s_o_temp2:  db "--temp", 0
+s_o_topp:   db "--top-p", 0
+s_o_nrng:   db "--no-repeat-ngram", 0
+s_o_nrng2:  db "--no-repeat-ngram-size", 0
+s_o_seed:   db "--seed", 0
+s_o_tok:    db "--tok", 0
+s_o_text:   db "--text", 0
+s_o_svg:    db "--svg", 0
+s_o_skip:   db "--skip-special", 0
+s_o_greedy: db "--greedy", 0
 
 section .bss
 align 8
@@ -95,6 +123,9 @@ arg_model:  resq 1
 arg_prompt: resq 1
 arg_out:    resq 1
 arg_gen:    resq 1
+arg_tok:    resq 1
+arg_text:   resq 1
+arg_svg:    resq 1
 pathbuf:    resb 1024
 namebuf:    resb 160
 
@@ -115,6 +146,27 @@ gen_count:  resd 1
 gen_tok:    resd 1
 gen_fd:     resd 1
 max_inter:  resd 1
+
+f_temp:     resd 1
+f_topp:     resd 1
+ngram_size: resd 1
+seed_arg:   resd 1
+seed_set:   resd 1
+temp_set:   resd 1
+sample_req: resd 1
+skip_spec:  resd 1
+rng_state:  resq 1
+text_fd:    resd 1
+svg_fd:     resd 1
+svg_hdr_st: resd 1
+svg_end_st: resd 1
+svg_done:   resd 1
+utf8_len:   resd 1
+utf8_buf:   resb 8
+tok_n_tokens: resd 1
+p_tok_off:  resq 1
+p_tok_blob: resq 1
+p_tflags:   resq 1
 
 f_eps:      resd 1
 f_theta:    resd 1
@@ -167,6 +219,10 @@ inv_freq:   resq 1
 logits:     resq 1
 kv_k:       resq 1
 kv_v:       resq 1
+hist_buf:   resq 1
+samp_p:     resq 1
+samp_i:     resq 1
+ban_mask:   resq 1
 
 section .text
 
@@ -1453,6 +1509,713 @@ layer_step:
     pop     rbx
     ret
 
+; ---------------------------------------------------------------- M5 sampler/streaming
+; open_write(rdi = path) -> eax = fd or -1
+open_write:
+    mov     eax, 2
+    mov     esi, 577                ; O_WRONLY|O_CREAT|O_TRUNC
+    mov     edx, 420                ; 0644
+    syscall
+    ret
+
+; write_all(rdi = buf, rsi = len, edx = fd) -> eax = 1 ok / 0 fail
+write_all:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    mov     r12, rsi
+    mov     r13d, edx
+.loop:
+    test    r12, r12
+    jz      .ok
+    mov     eax, 1
+    mov     edi, r13d
+    mov     rsi, rbx
+    mov     rdx, r12
+    syscall
+    test    rax, rax
+    jle     .fail
+    add     rbx, rax
+    sub     r12, rax
+    jmp     .loop
+.ok:
+    mov     eax, 1
+    jmp     .ret
+.fail:
+    xor     eax, eax
+.ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; rng_init(): seed xorshift64 from --seed, or getrandom(2), else constant
+rng_init:
+    cmp     dword [seed_set], 0
+    je      .random
+    mov     eax, [seed_arg]
+    jmp     .have
+.random:
+    sub     rsp, 16
+    mov     eax, 318                ; getrandom
+    mov     rdi, rsp
+    mov     esi, 8
+    xor     edx, edx
+    syscall
+    mov     rax, [rsp]
+    add     rsp, 16
+    test    rax, rax
+    jnz     .have
+    mov     rax, 0x9E3779B97F4A7C15
+.have:
+    test    rax, rax
+    jnz     .nz
+    mov     eax, 1
+.nz:
+    mov     [rng_state], rax
+    ret
+
+; rng_uniform() -> xmm0 in [0,1)
+rng_uniform:
+    mov     rax, [rng_state]
+    mov     rcx, rax
+    shr     rcx, 12
+    xor     rax, rcx
+    mov     rcx, rax
+    shl     rcx, 25
+    xor     rax, rcx
+    mov     rcx, rax
+    shr     rcx, 27
+    xor     rax, rcx
+    mov     [rng_state], rax
+    mov     rdx, 0x2545F4914F6CDD1D
+    imul    rax, rdx
+    shr     rax, 40
+    cvtsi2ss xmm0, rax
+    vmulss  xmm0, xmm0, [dc_inv24]
+    ret
+
+; ngram_ban(rdi = logits, esi = vocab): apply no-repeat-ngram by setting
+; forbidden token logits to -1e30. History length is cur_pos.
+ngram_ban:
+    push    rbp
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi
+    mov     r13d, esi
+    mov     r14, [hist_buf]
+    mov     ebx, [ngram_size]
+    dec     ebx                     ; k = ngram - 1
+    mov     r15d, [cur_pos]
+    sub     r15d, ebx               ; count = pos - k
+    jle     .ret
+    ; clear ban mask
+    mov     rdi, [ban_mask]
+    xor     eax, eax
+    mov     ecx, r13d
+    rep stosb
+    xor     r10d, r10d              ; banned count
+    xor     ebp, ebp                ; s
+.s_loop:
+    cmp     rbp, r15
+    jae     .scan_done
+    lea     r9, [r14 + rbp*4]       ; hist[s]
+    lea     r11, [r14 + r15*4]      ; current context
+    xor     r8d, r8d
+.cmp_loop:
+    cmp     r8, rbx
+    jae     .matched
+    mov     eax, [r9 + r8*4]
+    cmp     eax, [r11 + r8*4]
+    jne     .s_next
+    inc     r8
+    jmp     .cmp_loop
+.matched:
+    mov     eax, [r9 + rbx*4]       ; token following previous context
+    cmp     eax, r13d               ; ignore non-vocab ids (e.g. <image> in tiny models)
+    jae     .s_next
+    mov     rdi, [ban_mask]
+    cmp     byte [rdi + rax], 0
+    jne     .s_next
+    mov     byte [rdi + rax], 1
+    inc     r10d
+.s_next:
+    inc     rbp
+    jmp     .s_loop
+.scan_done:
+    test    r10d, r10d
+    jz      .ret
+    cmp     r10d, r13d
+    jae     .ret                    ; all banned: leave logits untouched
+    xor     r8d, r8d
+.apply:
+    cmp     r8, r13
+    jae     .ret
+    mov     rdi, [ban_mask]
+    cmp     byte [rdi + r8], 0
+    je      .anext
+    vmovss  xmm0, [dc_negbig]
+    vmovss  [r12 + r8*4], xmm0
+.anext:
+    inc     r8
+    jmp     .apply
+.ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    pop     rbp
+    ret
+
+; heap_sift(rdi = probs, rsi = ids, rdx = size, rcx = root): max-heap sift down
+heap_sift:
+    mov     r8, rcx
+.loop:
+    lea     r9, [r8*2 + 1]          ; left
+    cmp     r9, rdx
+    jae     .done
+    mov     r10, r9                 ; largest = left
+    lea     r11, [r9 + 1]           ; right
+    cmp     r11, rdx
+    jae     .have_largest
+    vmovss  xmm0, [rdi + r9*4]
+    vmovss  xmm1, [rdi + r11*4]
+    vcomiss xmm1, xmm0
+    jbe     .have_largest
+    mov     r10, r11
+.have_largest:
+    vmovss  xmm0, [rdi + r8*4]
+    vmovss  xmm1, [rdi + r10*4]
+    vcomiss xmm1, xmm0
+    jbe     .done
+    mov     eax, [rdi + r8*4]
+    mov     ecx, [rdi + r10*4]
+    mov     [rdi + r8*4], ecx
+    mov     [rdi + r10*4], eax
+    mov     eax, [rsi + r8*4]
+    mov     ecx, [rsi + r10*4]
+    mov     [rsi + r8*4], ecx
+    mov     [rsi + r10*4], eax
+    mov     r8, r10
+    jmp     .loop
+.done:
+    ret
+
+; sort_probs(rdi = probs, rsi = ids, rdx = n): ascending heapsort by prob
+sort_probs:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     r14, rdx
+    cmp     r14, 2
+    jb      .done
+    mov     r15, r14
+    shr     r15, 1
+.build:
+    test    r15, r15
+    jz      .extract_init
+    dec     r15
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, r14
+    mov     rcx, r15
+    call    heap_sift
+    jmp     .build
+.extract_init:
+    mov     r15, r14
+    dec     r15
+.extract:
+    test    r15, r15
+    jz      .done
+    mov     eax, [r12]
+    mov     ecx, [r12 + r15*4]
+    mov     [r12], ecx
+    mov     [r12 + r15*4], eax
+    mov     eax, [r13]
+    mov     ecx, [r13 + r15*4]
+    mov     [r13], ecx
+    mov     [r13 + r15*4], eax
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, r15
+    xor     ecx, ecx
+    call    heap_sift
+    dec     r15
+    jmp     .extract
+.done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; sample_full(rdi = probs, esi = n) -> eax = token id
+sample_full:
+    push    r12
+    push    r13
+    mov     r12, rdi
+    mov     r13d, esi
+    call    rng_uniform
+    vxorps  xmm1, xmm1, xmm1
+    xor     eax, eax
+.loop:
+    cmp     eax, r13d
+    jae     .last
+    vaddss  xmm1, xmm1, [r12 + rax*4]
+    vcomiss xmm1, xmm0
+    ja      .found
+    inc     eax
+    jmp     .loop
+.last:
+    mov     eax, r13d
+    dec     eax
+.found:
+    pop     r13
+    pop     r12
+    ret
+
+; sample_topp(rdi = probs, esi = n) -> eax = token id
+sample_topp:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi
+    mov     r13d, esi
+    mov     r14, [samp_p]
+    mov     r15, [samp_i]
+    xor     ecx, ecx
+.copy:
+    cmp     ecx, r13d
+    jae     .copied
+    vmovss  xmm0, [r12 + rcx*4]
+    vmovss  [r14 + rcx*4], xmm0
+    mov     [r15 + rcx*4], ecx
+    inc     ecx
+    jmp     .copy
+.copied:
+    mov     rdi, r14
+    mov     rsi, r15
+    mov     rdx, r13
+    call    sort_probs
+    mov     ebx, r13d
+    vxorps  xmm2, xmm2, xmm2
+.find_cut:
+    test    ebx, ebx
+    jz      .cut_found
+    dec     ebx
+    vmovss  xmm0, [r14 + rbx*4]
+    vaddss  xmm2, xmm2, xmm0
+    vcomiss xmm2, [f_topp]
+    jae     .cut_found
+    jmp     .find_cut
+.cut_found:
+    call    rng_uniform
+    vmulss  xmm0, xmm0, xmm2        ; target in [0, kept mass)
+    vxorps  xmm1, xmm1, xmm1
+    mov     ecx, r13d
+.scan:
+    dec     ecx
+    vmovss  xmm3, [r14 + rcx*4]
+    vaddss  xmm1, xmm1, xmm3
+    vcomiss xmm1, xmm0
+    ja      .found
+    cmp     ecx, ebx
+    ja      .scan
+    mov     ecx, ebx
+.found:
+    mov     eax, [r15 + rcx*4]
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; sample_token(rdi = logits, esi = vocab) -> eax = token id
+sample_token:
+    push    r12
+    push    r13
+    mov     r12, rdi
+    mov     r13d, esi
+    cmp     dword [ngram_size], 0
+    je      .no_ban
+    mov     rdi, r12
+    mov     esi, r13d
+    call    ngram_ban
+.no_ban:
+    vmovss  xmm0, [f_temp]
+    vxorps  xmm1, xmm1, xmm1
+    vcomiss xmm0, xmm1
+    ja      .do_sample
+    mov     rdi, r12
+    mov     esi, r13d
+    call    uvs_argmax
+    jmp     .ret
+.do_sample:
+    vmovss  xmm0, [dc_one]
+    vdivss  xmm0, xmm0, [f_temp]
+    mov     rdi, r12
+    mov     ecx, r13d
+    call    scale_f32
+    mov     rdi, r12
+    mov     rsi, r12
+    mov     rdx, r13
+    call    uvs_softmax
+    vmovss  xmm0, [f_topp]
+    vmovss  xmm1, [dc_one]
+    vcomiss xmm0, xmm1
+    jb      .do_topp
+    mov     rdi, r12
+    mov     esi, r13d
+    call    sample_full
+    jmp     .ret
+.do_topp:
+    mov     rdi, r12
+    mov     esi, r13d
+    call    sample_topp
+.ret:
+    pop     r13
+    pop     r12
+    ret
+
+; svg_feed(rdi = bytes, rsi = len): stream bytes into svg_fd, keeping only
+; the first <svg ... </svg> span.
+svg_feed:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi
+    mov     r13, rsi
+.loop:
+    test    r13, r13
+    jz      .ret
+    cmp     dword [svg_done], 0
+    jne     .ret
+    movzx   ebx, byte [r12]
+    inc     r12
+    dec     r13
+    mov     ecx, [svg_hdr_st]
+    cmp     ecx, 4
+    jae     .inside
+    lea     rdx, [svg_hdr_pat]
+    movzx   eax, byte [rdx + rcx]
+    cmp     ebx, eax
+    je      .hdr_match
+    xor     ecx, ecx
+    cmp     ebx, '<'
+    jne     .hdr_store
+    mov     ecx, 1
+.hdr_store:
+    mov     [svg_hdr_st], ecx
+    jmp     .loop
+.hdr_match:
+    inc     ecx
+    mov     [svg_hdr_st], ecx
+    cmp     ecx, 4
+    jne     .loop
+    lea     rdi, [svg_hdr_pat]
+    mov     esi, 4
+    mov     edx, [svg_fd]
+    call    write_all
+    test    eax, eax
+    jz      .fail
+    mov     dword [svg_end_st], 0
+    jmp     .loop
+.inside:
+    sub     rsp, 16
+    mov     [rsp], bl
+    mov     rdi, rsp
+    mov     esi, 1
+    mov     edx, [svg_fd]
+    call    write_all
+    add     rsp, 16
+    test    eax, eax
+    jz      .fail
+    mov     ecx, [svg_end_st]
+    lea     rdx, [svg_end_pat]
+    movzx   eax, byte [rdx + rcx]
+    cmp     ebx, eax
+    je      .end_match
+    xor     ecx, ecx
+    cmp     ebx, '<'
+    jne     .end_store
+    mov     ecx, 1
+.end_store:
+    mov     [svg_end_st], ecx
+    jmp     .loop
+.end_match:
+    inc     ecx
+    mov     [svg_end_st], ecx
+    cmp     ecx, 6
+    jne     .loop
+    mov     dword [svg_done], 1
+    mov     eax, 3
+    mov     edi, [svg_fd]
+    syscall
+    mov     dword [svg_fd], 0
+    jmp     .ret
+.fail:
+    lea     rdi, [m_out]
+    call    die
+.ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; emit_stream_chunk(rdi = bytes, rsi = len): write resolved UTF-8 to --text
+; and feed the SVG extractor
+emit_stream_chunk:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rdi
+    mov     r13, rsi
+    cmp     qword [arg_text], 0
+    je      .try_svg
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     edx, [text_fd]
+    call    write_all
+    test    eax, eax
+    jz      .fail
+.try_svg:
+    cmp     qword [arg_svg], 0
+    je      .done
+    cmp     dword [svg_done], 0
+    jne     .done
+    mov     rdi, r12
+    mov     rsi, r13
+    call    svg_feed
+.done:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.fail:
+    lea     rdi, [m_out]
+    call    die
+
+; utf8_feed(rdi = raw bytes, rsi = len): streaming lossy UTF-8 transcoder.
+; Incomplete multi-byte sequences are buffered across token boundaries.
+utf8_feed:
+    push    rbp
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi
+    mov     r13, rsi
+.input:
+    test    r13, r13
+    jz      .ret
+    movzx   eax, byte [r12]
+    inc     r12
+    dec     r13
+    lea     rbx, [utf8_buf]
+    mov     edx, [utf8_len]
+    mov     [rbx + rdx], al
+    inc     edx
+    mov     [utf8_len], edx
+.process:
+    mov     edx, [utf8_len]
+    test    edx, edx
+    jz      .input
+    lea     rbx, [utf8_buf]
+    movzx   eax, byte [rbx]
+    cmp     eax, 0x80
+    jb      .ascii
+    cmp     eax, 0xC2
+    jb      .invalid1
+    cmp     eax, 0xDF
+    jbe     .lead2
+    cmp     eax, 0xE0
+    je      .e0
+    cmp     eax, 0xEC
+    jbe     .lead3
+    cmp     eax, 0xED
+    je      .ed
+    cmp     eax, 0xEF
+    jbe     .lead3
+    cmp     eax, 0xF0
+    je      .f0
+    cmp     eax, 0xF3
+    jbe     .lead4
+    cmp     eax, 0xF4
+    je      .f4
+    jmp     .invalid1
+.lead2:
+    mov     r14d, 2
+    mov     r15d, 0x80
+    mov     ebp, 0xBF
+    jmp     .validate
+.lead3:
+    mov     r14d, 3
+    mov     r15d, 0x80
+    mov     ebp, 0xBF
+    jmp     .validate
+.e0:
+    mov     r14d, 3
+    mov     r15d, 0xA0
+    mov     ebp, 0xBF
+    jmp     .validate
+.ed:
+    mov     r14d, 3
+    mov     r15d, 0x80
+    mov     ebp, 0x9F
+    jmp     .validate
+.lead4:
+    mov     r14d, 4
+    mov     r15d, 0x80
+    mov     ebp, 0xBF
+    jmp     .validate
+.f0:
+    mov     r14d, 4
+    mov     r15d, 0x90
+    mov     ebp, 0xBF
+    jmp     .validate
+.f4:
+    mov     r14d, 4
+    mov     r15d, 0x80
+    mov     ebp, 0x8F
+.validate:
+    mov     r10d, [utf8_len]
+    cmp     r10d, r14d
+    jbe     .have_avail
+    mov     r10d, r14d
+.have_avail:
+    mov     ecx, 1
+.vloop:
+    cmp     ecx, r10d
+    jae     .vdone
+    movzx   eax, byte [rbx + rcx]
+    cmp     ecx, 1
+    jne     .cont_generic
+    cmp     eax, r15d
+    jb      .vinvalid
+    cmp     eax, ebp
+    ja      .vinvalid
+    jmp     .vnext
+.cont_generic:
+    cmp     eax, 0x80
+    jb      .vinvalid
+    cmp     eax, 0xBF
+    ja      .vinvalid
+.vnext:
+    inc     ecx
+    jmp     .vloop
+.vinvalid:
+    mov     r8d, ecx                ; consume accepted prefix
+    lea     rdi, [utf8_repl]
+    mov     esi, 3
+    jmp     .emit_common
+.vdone:
+    mov     ecx, [utf8_len]
+    cmp     ecx, r14d
+    jb      .input                  ; wait for more continuation bytes
+    mov     r8d, r14d
+    mov     rdi, rbx
+    mov     esi, r14d
+    jmp     .emit_common
+.ascii:
+    mov     r8d, 1
+    mov     rdi, rbx
+    mov     esi, 1
+    jmp     .emit_common
+.invalid1:
+    mov     r8d, 1
+    lea     rdi, [utf8_repl]
+    mov     esi, 3
+.emit_common:
+    push    r8
+    call    emit_stream_chunk
+    pop     r8
+    ; shift pending buffer left by r8d bytes
+    mov     ecx, [utf8_len]
+    sub     ecx, r8d
+    mov     [utf8_len], ecx
+    xor     eax, eax
+    lea     rsi, [rbx + r8]
+.shift:
+    cmp     eax, ecx
+    jae     .process
+    mov     dl, [rsi + rax]
+    mov     [rbx + rax], dl
+    inc     eax
+    jmp     .shift
+.ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    pop     rbp
+    ret
+
+; utf8_finish(): flush incomplete trailing sequence as one U+FFFD
+utf8_finish:
+    cmp     dword [utf8_len], 0
+    je      .ret
+    lea     rdi, [utf8_repl]
+    mov     esi, 3
+    call    emit_stream_chunk
+    mov     dword [utf8_len], 0
+.ret:
+    ret
+
+; emit_token(edi = token id): stream raw token bytes to --text / --svg files
+emit_token:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    mov     ebx, edi
+    cmp     ebx, [tok_n_tokens]
+    jae     .ret
+    cmp     dword [skip_spec], 0
+    je      .no_skip
+    mov     rax, [p_tflags]
+    test    byte [rax + rbx], 1
+    jnz     .ret
+.no_skip:
+    cmp     qword [arg_text], 0
+    jne     .has_out
+    cmp     qword [arg_svg], 0
+    je      .ret
+.has_out:
+    mov     rax, [p_tok_off]
+    mov     r12d, [rax + rbx*4]
+    mov     r13d, [rax + rbx*4 + 4]
+    sub     r13d, r12d
+    mov     r14, [p_tok_blob]
+    add     r14, r12
+    mov     rdi, r14
+    mov     rsi, r13
+    call    utf8_feed
+.ret:
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 %macro ALLOC_SLOT 2
     lea     rdi, [%1]
     mov     rsi, %2
@@ -1462,23 +2225,237 @@ layer_step:
 ; ---------------------------------------------------------------- entry
 _start:
     mov     rbp, rsp
-    mov     r10d, [rbp]
-    cmp     r10d, 4
-    jb      .usage
-    cmp     r10d, 5
-    ja      .usage
-    mov     rax, [rbp + 16]
-    mov     [arg_model], rax
-    mov     rax, [rbp + 24]
-    mov     [arg_prompt], rax
-    mov     rax, [rbp + 32]
-    mov     [arg_out], rax
+    lea     r12, [rbp + 8]          ; argv array (argv[0] at +8)
+    mov     r13d, [rbp]             ; argc
     mov     dword [max_new], 0
-    cmp     r10d, 5
-    jne     .args_done
-    mov     rdi, [rbp + 40]
+    mov     dword [f_temp], 0
+    mov     dword [f_topp], 0x3f800000   ; 1.0
+    mov     dword [ngram_size], 0
+    mov     dword [seed_arg], 0
+    mov     dword [seed_set], 0
+    mov     dword [temp_set], 0
+    mov     dword [sample_req], 0
+    mov     dword [skip_spec], 0
+    mov     qword [arg_tok], 0
+    mov     qword [arg_text], 0
+    mov     qword [arg_svg], 0
+    mov     qword [arg_model], 0
+    mov     qword [arg_prompt], 0
+    mov     qword [arg_out], 0
+    mov     dword [tok_n_tokens], 0
+    mov     r14d, 1                 ; arg index
+    xor     r15d, r15d              ; positional count
+.arg_loop:
+    cmp     r14d, r13d
+    jae     .arg_done
+    mov     rbx, [r12 + r14*8]
+    cmp     byte [rbx], '-'
+    jne     .positional
+    cmp     byte [rbx + 1], 0
+    je      .positional
+    mov     rdi, rbx
+    lea     rsi, [s_o_maxnew]
+    call    streq
+    test    eax, eax
+    jnz     .opt_maxnew
+    mov     rdi, rbx
+    lea     rsi, [s_o_temp]
+    call    streq
+    test    eax, eax
+    jnz     .opt_temp
+    mov     rdi, rbx
+    lea     rsi, [s_o_temp2]
+    call    streq
+    test    eax, eax
+    jnz     .opt_temp
+    mov     rdi, rbx
+    lea     rsi, [s_o_topp]
+    call    streq
+    test    eax, eax
+    jnz     .opt_topp
+    mov     rdi, rbx
+    lea     rsi, [s_o_nrng]
+    call    streq
+    test    eax, eax
+    jnz     .opt_nrng
+    mov     rdi, rbx
+    lea     rsi, [s_o_nrng2]
+    call    streq
+    test    eax, eax
+    jnz     .opt_nrng
+    mov     rdi, rbx
+    lea     rsi, [s_o_seed]
+    call    streq
+    test    eax, eax
+    jnz     .opt_seed
+    mov     rdi, rbx
+    lea     rsi, [s_o_tok]
+    call    streq
+    test    eax, eax
+    jnz     .opt_tok
+    mov     rdi, rbx
+    lea     rsi, [s_o_text]
+    call    streq
+    test    eax, eax
+    jnz     .opt_text
+    mov     rdi, rbx
+    lea     rsi, [s_o_svg]
+    call    streq
+    test    eax, eax
+    jnz     .opt_svg
+    mov     rdi, rbx
+    lea     rsi, [s_o_skip]
+    call    streq
+    test    eax, eax
+    jnz     .opt_skip
+    mov     rdi, rbx
+    lea     rsi, [s_o_greedy]
+    call    streq
+    test    eax, eax
+    jnz     .opt_greedy
+    jmp     .bad_arg
+.opt_maxnew:
+    inc     r14d
+    cmp     r14d, r13d
+    jae     .bad_arg
+    mov     rdi, [r12 + r14*8]
     call    parse_u32
     mov     [max_new], eax
+    inc     r14d
+    jmp     .arg_loop
+.opt_temp:
+    inc     r14d
+    cmp     r14d, r13d
+    jae     .bad_arg
+    mov     rdi, [r12 + r14*8]
+    call    parse_f32
+    vmovss  [f_temp], xmm0
+    mov     dword [temp_set], 1
+    inc     r14d
+    jmp     .arg_loop
+.opt_topp:
+    inc     r14d
+    cmp     r14d, r13d
+    jae     .bad_arg
+    mov     rdi, [r12 + r14*8]
+    call    parse_f32
+    vmovss  [f_topp], xmm0
+    mov     dword [sample_req], 1
+    inc     r14d
+    jmp     .arg_loop
+.opt_nrng:
+    inc     r14d
+    cmp     r14d, r13d
+    jae     .bad_arg
+    mov     rdi, [r12 + r14*8]
+    call    parse_u32
+    mov     [ngram_size], eax
+    inc     r14d
+    jmp     .arg_loop
+.opt_seed:
+    inc     r14d
+    cmp     r14d, r13d
+    jae     .bad_arg
+    mov     rdi, [r12 + r14*8]
+    call    parse_u32
+    mov     [seed_arg], eax
+    mov     dword [seed_set], 1
+    inc     r14d
+    jmp     .arg_loop
+.opt_tok:
+    inc     r14d
+    cmp     r14d, r13d
+    jae     .bad_arg
+    mov     rax, [r12 + r14*8]
+    mov     [arg_tok], rax
+    inc     r14d
+    jmp     .arg_loop
+.opt_text:
+    inc     r14d
+    cmp     r14d, r13d
+    jae     .bad_arg
+    mov     rax, [r12 + r14*8]
+    mov     [arg_text], rax
+    inc     r14d
+    jmp     .arg_loop
+.opt_svg:
+    inc     r14d
+    cmp     r14d, r13d
+    jae     .bad_arg
+    mov     rax, [r12 + r14*8]
+    mov     [arg_svg], rax
+    inc     r14d
+    jmp     .arg_loop
+.opt_skip:
+    mov     dword [skip_spec], 1
+    inc     r14d
+    jmp     .arg_loop
+.opt_greedy:
+    mov     dword [f_temp], 0
+    mov     dword [f_topp], 0x3f800000
+    mov     dword [temp_set], 1
+    mov     dword [sample_req], 0
+    inc     r14d
+    jmp     .arg_loop
+.positional:
+    cmp     r15d, 0
+    jne     .pos1
+    mov     [arg_model], rbx
+    inc     r15d
+    inc     r14d
+    jmp     .arg_loop
+.pos1:
+    cmp     r15d, 1
+    jne     .pos2
+    mov     [arg_prompt], rbx
+    inc     r15d
+    inc     r14d
+    jmp     .arg_loop
+.pos2:
+    cmp     r15d, 2
+    jne     .pos3
+    mov     [arg_out], rbx
+    inc     r15d
+    inc     r14d
+    jmp     .arg_loop
+.pos3:
+    cmp     r15d, 3
+    jne     .bad_arg
+    mov     rdi, rbx
+    call    parse_u32
+    mov     [max_new], eax
+    inc     r15d
+    inc     r14d
+    jmp     .arg_loop
+.arg_done:
+    cmp     qword [arg_model], 0
+    je      .bad_arg
+    cmp     qword [arg_prompt], 0
+    je      .bad_arg
+    cmp     qword [arg_out], 0
+    je      .bad_arg
+    ; hard cap: never generate more than 30000 tokens
+    cmp     dword [max_new], 30000
+    jbe     .cap_ok
+    mov     dword [max_new], 30000
+.cap_ok:
+    ; top-p without explicit --temperature implies sampling at T=1
+    cmp     dword [sample_req], 0
+    je      .no_implied_temp
+    cmp     dword [temp_set], 0
+    jne     .no_implied_temp
+    mov     dword [f_temp], 0x3f800000
+.no_implied_temp:
+    ; text/svg output requires a tokenizer and generation mode
+    cmp     qword [arg_text], 0
+    jne     .need_tok
+    cmp     qword [arg_svg], 0
+    je      .args_done
+.need_tok:
+    cmp     qword [arg_tok], 0
+    je      .bad_arg
+    cmp     dword [max_new], 0
+    je      .bad_arg
 .args_done:
     cld
     and     rsp, -16
@@ -1550,6 +2527,33 @@ _start:
     test    eax, eax
     jz      .prompt_fail
 
+    ; ---- optional UVT1 tokenizer for streaming text / direct SVG output
+    cmp     qword [arg_tok], 0
+    je      .no_tok
+    mov     rdi, [arg_tok]
+    call    load_file
+    test    rax, rax
+    jz      .tok_fail
+    cmp     rdx, 80
+    jb      .tok_fail
+    cmp     dword [rax], 0x31545655 ; "UVT1"
+    jne     .tok_fail
+    cmp     dword [rax + T_VERSION], 1
+    jne     .tok_fail
+    mov     rdi, rax
+    mov     ecx, [rax + T_NTOKENS]
+    mov     [tok_n_tokens], ecx
+    mov     ecx, [rax + T_OTOKOFF]
+    lea     rcx, [rdi + rcx]
+    mov     [p_tok_off], rcx
+    mov     ecx, [rax + T_OTOKBLOB]
+    lea     rcx, [rdi + rcx]
+    mov     [p_tok_blob], rcx
+    mov     ecx, [rax + T_OTFLAGS]
+    lea     rcx, [rdi + rcx]
+    mov     [p_tflags], rcx
+.no_tok:
+
     ; ---- scratch + KV cache
     mov     eax, [hidden]
     shl     rax, 2
@@ -1601,6 +2605,19 @@ _start:
     shl     rax, 2
     mov     r13, rax
     ALLOC_SLOT logits, r13
+    ALLOC_SLOT samp_p, r13
+    ALLOC_SLOT samp_i, r13
+
+    mov     eax, [vocab]
+    mov     r13, rax
+    ALLOC_SLOT ban_mask, r13
+
+    mov     eax, [L]
+    add     eax, [max_new]
+    add     eax, 1
+    shl     rax, 2
+    mov     r13, rax
+    ALLOC_SLOT hist_buf, r13
 
     mov     eax, [n_layers]
     mov     ecx, [kv_cap]
@@ -1642,6 +2659,8 @@ _start:
     cmp     eax, 0
     jne     .is_vec
     mov     eax, [r14 + 4]          ; token id
+    mov     rdx, [hist_buf]
+    mov     [rdx + r15*4], eax
     add     r14, 8
     mov     rdx, rax
     mov     r10, [t_embed]
@@ -1655,6 +2674,9 @@ _start:
     call    uvs_embed_row
     jmp     .got_pos
 .is_vec:
+    mov     eax, 128815             ; <image> placeholder for ngram history
+    mov     rdx, [hist_buf]
+    mov     [rdx + r15*4], eax
     mov     rdi, [xbuf]
     lea     rsi, [r14 + 4]
     mov     edx, [hidden]
@@ -1733,14 +2755,34 @@ _start:
 
     ; ---- greedy decode mode: write u32 token ids to arg_out
 .gen_begin:
-    mov     eax, 2
+    mov     dword [utf8_len], 0
     mov     rdi, [arg_out]
-    mov     esi, 577
-    mov     edx, 420
-    syscall
+    call    open_write
     test    rax, rax
     js      .out_fail
     mov     [gen_fd], eax
+    mov     dword [text_fd], 0
+    mov     dword [svg_fd], 0
+    mov     dword [svg_hdr_st], 0
+    mov     dword [svg_end_st], 0
+    mov     dword [svg_done], 0
+    cmp     qword [arg_text], 0
+    je      .no_text_open
+    mov     rdi, [arg_text]
+    call    open_write
+    test    rax, rax
+    js      .out_fail
+    mov     [text_fd], eax
+.no_text_open:
+    cmp     qword [arg_svg], 0
+    je      .no_svg_open
+    mov     rdi, [arg_svg]
+    call    open_write
+    test    rax, rax
+    js      .out_fail
+    mov     [svg_fd], eax
+.no_svg_open:
+    call    rng_init
     mov     dword [gen_count], 0
     mov     eax, [L]
     mov     [cur_pos], eax
@@ -1759,15 +2801,22 @@ _start:
     call    matvec
     mov     rdi, [logits]
     mov     esi, [vocab]
-    call    uvs_argmax
+    call    sample_token
     mov     [gen_tok], eax
-    mov     eax, 1
-    mov     edi, [gen_fd]
-    lea     rsi, [gen_tok]
-    mov     edx, 4
-    syscall
-    cmp     rax, 4
-    jne     .out_fail
+    ; append generated token to ngram history
+    mov     rcx, [hist_buf]
+    mov     edx, [cur_pos]
+    mov     [rcx + rdx*4], eax
+    ; stream token id
+    lea     rdi, [gen_tok]
+    mov     esi, 4
+    mov     edx, [gen_fd]
+    call    write_all
+    test    eax, eax
+    jz      .out_fail
+    ; stream text / direct SVG if requested
+    mov     edi, [gen_tok]
+    call    emit_token
     inc     dword [gen_count]
     mov     eax, [gen_tok]
     cmp     eax, 1                  ; EOS
@@ -1776,7 +2825,7 @@ _start:
     cmp     ecx, [max_new]
     jae     .gen_done
     ; embed next token into xbuf
-    mov     rdx, rax
+    mov     edx, [gen_tok]
     mov     r10, [t_embed]
     mov     rdi, [xbuf]
     mov     rsi, r10
@@ -1802,9 +2851,22 @@ _start:
     inc     dword [cur_pos]
     jmp     .gen_loop
 .gen_done:
+    call    utf8_finish
     mov     eax, 3
     mov     edi, [gen_fd]
     syscall
+    mov     edi, [text_fd]
+    test    edi, edi
+    jz      .no_text_close
+    mov     eax, 3
+    syscall
+.no_text_close:
+    mov     edi, [svg_fd]
+    test    edi, edi
+    jz      .no_svg_close
+    mov     eax, 3
+    syscall
+.no_svg_close:
     mov     eax, 60
     xor     edi, edi
     syscall
@@ -1823,6 +2885,12 @@ _start:
     call    die
 .prompt_fail:
     lea     rdi, [m_prompt]
+    call    die
+.tok_fail:
+    lea     rdi, [m_tok]
+    call    die
+.bad_arg:
+    lea     rdi, [m_arg]
     call    die
 .out_fail:
     lea     rdi, [m_out]

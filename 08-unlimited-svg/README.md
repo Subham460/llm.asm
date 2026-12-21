@@ -9,7 +9,7 @@ The work is split at the **vector contract** of the model:
 | Part | Scope | Status |
 |---|---|---|
 | **A — image → vectors** | image preprocess → SAM-ViT-B → CLIP-L/14 → neck → projector → 1057×1280 embeddings | CPU/PyTorch reference implemented (`tools/partA_torch.py`), verified against the official DeepEncoder (see `build/e2e` notes); pure-NASM/GPU kernels still todo |
-| **B — vectors → SVG** | 12-layer decoder (Llama-MHA + DeepSeek MoE), tokenizer, greedy loop, SVG text | **this repo**: NASM kernels, synthetic parity, freestanding pure-NASM decoder and tokenizer, real q8_0 weights converted and end-to-end SVG generated. HF logit parity / GPU next |
+| **B — vectors → SVG** | 12-layer decoder (Llama-MHA + DeepSeek MoE), tokenizer, sampler (greedy/temperature/top-p/no-repeat-ngram), streaming text + direct SVG | **this repo**: NASM kernels, synthetic parity, freestanding pure-NASM decoder/tokenizer, M5 sampler/streaming, real q8_0 weights converted and end-to-end SVG generated. HF logit parity / GPU next |
 
 Everything in `docs/` is derived from the actual HF checkpoint/config/code, not from
 memory: `docs/decoder-spec.md`, `docs/uvs-format.md`, `docs/partA-vision.md`,
@@ -18,8 +18,9 @@ memory: `docs/decoder-spec.md`, `docs/uvs-format.md`, `docs/partA-vision.md`,
 ## What is verified right now
 
 ```
-$ make test
+$ make test                              # 53 PASS overall
 PASS gemv_f32  ... PASS argmax            (11/11 kernels, max diff <= 2.4e-7 vs numpy)
+[PASS] ...                                (11/11 M5 sampler/streaming tests)
 [PASS] tokens-L4      max|diff|=5.96e-07  argmax got=82 exp=82      (f32 model)
 [PASS] tokens-L6      max|diff|=4.77e-07  argmax got=110 exp=110
 [PASS] mixed-vec+tok  max|diff|=5.96e-07  argmax got=141 exp=141
@@ -48,7 +49,7 @@ image (2048x2048) -> tools/partA_torch.py -> 1057 x 1280 vectors
   -> tools/detok.py -> output/e2e-circles/output.svg
 ```
 
-The engine stopped on EOS after **218 tokens** and produced a well-formed SVG containing
+The greedy engine stopped on EOS after **218 tokens** and produced a well-formed SVG containing
 the white background and three paths with the expected colours/centres
 (`#ed6b6c`, `#6bcd80`, `#708bf2`; centres ~(513,361), (365,619), (659,621), r≈249).
 Artifacts: `output/e2e-circles/{input.png,output.svg,output.txt,tokens.bin}`.
@@ -60,9 +61,10 @@ input): max|diff| 1.94e-5, mean 2.2e-7, min row cosine 0.9999998.
 ```
 asm/kernels.asm        AVX2+FMA+F16C NASM kernels: gemv f32/q8_0/q4_0, rmsnorm, silu_mul,
                        add, embed_row, softmax, topk, argmax, internal expf (no libc)
-asm/decoder.asm        M3 freestanding engine: _start, raw syscalls, sequential UVS1
-                       loader, cfg parser, RoPE (x87 trig), causal attention + KV cache,
-                       layer/MoE orchestration, lm_head -> bin/decoder (static, no libc)
+asm/decoder.asm        M3+M5 freestanding engine: _start, raw syscalls, sequential UVS1
+                       loader, cfg parser, RoPE, causal attention + KV cache, layer/MoE
+                       orchestration, lm_head, sampler, streaming lossy UTF-8/SVG ->
+                       bin/decoder (static, no libc)
 asm/tokenizer.asm      M4 freestanding tokenizer/detokenizer over UVT1 -> bin/tokenizer
 src/run_decoder.c      M2 host harness (libc + mmap C orchestration), kept as reference
 tools/uvs.py           UVS1 container read/write, Q8_0 / Q4_0 block quant, numpy dequant
@@ -77,13 +79,14 @@ tools/e2e.py           end-to-end driver (image -> SVG)
 tests/ktest.py|.c     per-kernel parity vs numpy
 tests/parity.py        end-to-end decoder parity vs numpy reference
 tests/toktest.py       tokenizer parity vs HF tokenizers (oracle only)
+tests/m5test.py        sampler/greedy/EOS/cap/ngram/streaming/direct-SVG tests
 docs/                  verified architecture, container/tokenizer formats, Part A notes, milestones
 ```
 
 ## Quick start
 
 ```sh
-make test                              # build everything + run kernels/parity/tokenizer tests
+make test                              # build all + kernels/parity/M5 sampler/tokenizer tests
 
 # own tokenizer (needs tokenizer.json; tests use HF only as an oracle)
 python3 tools/make_tok.py --json /content/weights/tokenizer.json --out build/tokenizer.uvt
@@ -94,7 +97,12 @@ python3 tools/make_tok.py --json /content/weights/tokenizer.json --out build/tok
 python3 tools/convert_uvs.py --in /path/to/Unlimited-SVG --out uvs/decoder-q8.uvs \
         --part decoder --dtype q8_0
 ./bin/decoder uvs/decoder-q8.uvs prompt.bin logits.bin     # one-shot last-position logits
-./bin/decoder uvs/decoder-q8.uvs prompt.bin tokens.bin 12000   # greedy decode -> u32 ids
+./bin/decoder uvs/decoder-q8.uvs prompt.bin tokens.bin 30000   # greedy decode -> u32 ids
+# M5 sampling + direct streaming text / SVG (tokenizer required for --text/--svg):
+./bin/decoder uvs/decoder-q8.uvs prompt.bin tokens.bin 30000 \
+        --temperature 0.8 --top-p 0.9 --no-repeat-ngram 5 --seed 42 \
+        --tok build/tokenizer.uvt --text output.txt --svg output.svg --skip-special
+# greedy default: --temperature 0 / --greedy; cap is always <= 30000 tokens
 # or ./bin/run_decoder for the M2 C/libc harness
 
 # full pipeline with the CPU Part A reference (requires /content/weights/tokenizer.json)
@@ -133,8 +141,11 @@ no libc.
   NASM `bin/tokenizer` encodes/decodes with lossy UTF-8 output, and
   `make_prompt.py` / `detok.py` / `svg_extract.py` no longer use HF `tokenizers`
   (13/13 `tests/toktest.py` PASS vs. the HF oracle).
-* **Sampler (M5)**: greedy argmax only; temperature/top-p/no-repeat-ngram options not yet
-  implemented. The generation loop is in `asm/decoder.asm` (it stops on EOS / MAX_NEW).
+* **Sampler (M5)** is **done** in the freestanding decoder: greedy default, optional
+  temperature / top-p / no-repeat-ngram / seed, hard 30k-token cap, EOS stop, lossy UTF-8
+  streaming `--text` and direct first-`<svg>...</svg>` extraction `--svg`. The pre-M5 real
+  circle output was extracted with host helpers; the new in-decoder streaming path is
+  verified by `tests/m5test.py` on the tiny model (including the real UVT1 tokenizer).
 * **HF-logit parity (M6)** on real weights has not been run (this sandbox has no GPU and
   no spare RAM for both BF16 models); real-weight end-to-end output is semantically exact
   for the circle test, and synthetic parity covers the math. GPU kernels (M7) are todo.

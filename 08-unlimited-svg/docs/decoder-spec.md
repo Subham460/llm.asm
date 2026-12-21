@@ -88,7 +88,9 @@ logits = lm_head( rmsnorm(x, model.norm) )   # [129280]
 ```
 
 Sampling in the reference: greedy (`do_sample=False`), `repetition_penalty=1`,
-`no_repeat_ngram_size=0`, `max_new_tokens=30000`, stop at eos.
+`no_repeat_ngram_size=0`, `max_new_tokens=30000`, stop at eos. Our M5 sampler supports
+the greedy default plus optional temperature/top-p and HF-style no-repeat-ngram masking;
+generation always stops at EOS and is capped at 30000 new tokens (including EOS).
 
 ## 4. Vector contract (handoff from Part 1)
 
@@ -104,13 +106,45 @@ replacement embeddings directly. With `crop_mode=False`, `base_size = image_size
    `embed_tokens` (or a prompt token id in this repo's `.prompt` format).
 4. Position ids are the plain sequence indices `0..n-1` (the image block occupies 1057 positions).
 
-Both `bin/decoder` (M3 pure-NASM, static ELF) and `bin/run_decoder` (M2 C harness) read
-exactly that: `<out>.prompt` = `u32 n_pos`, then per position `u32 kind` + (`u32 token_id`
-if kind=0, or `f32[1280]` if kind=1), and write `f32[vocab]` logits for the last position
-(the next token is `argmax`). `bin/decoder` additionally accepts an optional 4th argument
-`MAX_NEW`: with `MAX_NEW > 0` it runs greedy generation in-process (KV cache sized
-`prompt_len + MAX_NEW`, stops on EOS id 1 or after `MAX_NEW` tokens) and writes the
-generated token ids as little-endian `u32` values to the output path.
+Both `bin/decoder` (M3/M5 pure-NASM, static ELF) and `bin/run_decoder` (M2 C harness)
+read exactly that: `<out>.prompt` = `u32 n_pos`, then per position `u32 kind` + (`u32
+token_id` if kind=0, or `f32[1280]` if kind=1), and write `f32[vocab]` logits for the last
+position (the next token is `argmax`). `bin/decoder` additionally accepts an optional 4th
+positional argument `MAX_NEW` (or `--max-new N`): with `MAX_NEW > 0` it generates
+in-process (KV cache sized `prompt_len + MAX_NEW`, stopped by EOS id 1 or after `MAX_NEW`
+tokens, with `MAX_NEW` clamped to the hard cap **30000**) and writes the generated token
+ids as little-endian `u32` values to the output path. The output stream includes the final
+EOS id when one is generated. All options can be mixed with the positional arguments:
+
+```
+decoder model.uvs prompt.bin out [MAX_NEW]
+        [--max-new N] [--temperature T | --temp T] [--top-p P]
+        [--no-repeat-ngram N | --no-repeat-ngram-size N]
+        [--seed S] [--greedy]
+        [--tok tokenizer.uvt --text out.txt] [--svg out.svg] [--skip-special]
+```
+
+**Sampling contract (M5).** Greedy is the default (`--temperature 0`, `--greedy`).
+With `T > 0`, logits are divided by `T` and softmaxed; `--top-p P < 1` keeps the
+smallest set of highest-probability tokens whose cumulative mass reaches `P`, then samples
+from that nucleus (`P >= 1` samples the full distribution). Providing `--top-p` without
+`--temperature` implies `T = 1`. `--no-repeat-ngram N` (N >= 1; N=1 forbids reusing any
+history token) masks tokens that would continue an already-seen N-gram anywhere in the
+history; prompt positions are included and vector slots count as `<image>` id 128815.
+If every token would be banned the mask is skipped. Random draws use xorshift64* seeded
+by `--seed S` (S=0 is a valid deterministic seed); without `--seed` the seed comes from
+`getrandom` (syscall 318) with a fixed fallback.
+
+**Streaming / SVG contract.** `--text` requires `--tok UVT1` and generation mode and
+streams each emitted token's raw bytes through a streaming UTF-8 lossy transcoder
+(U+FFFD replacement, incomplete sequences buffered across token boundaries, exactly
+matching `bin/tokenizer decode` / Python `decode("utf-8", "replace")`). `--svg` likewise
+requires `--tok` and writes only the first complete `<svg` ... `</svg>` byte span (prefix
+text before `<svg` and suffix after `</svg>` are omitted), closing the file as soon as
+`</svg>` is seen. `--skip-special` drops tokens whose UVT1 flag bit 0 is set. `--text` and
+`--svg` may be used independently or together. All paths above use raw Linux syscalls only
+(`open/read/fstat/write/close/brk/getrandom/exit`); the binary remains static ELF with no
+libc or dynamic linker.
 
 ## 5. Storage / compute budget (decoder only)
 

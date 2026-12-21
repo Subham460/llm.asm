@@ -58,6 +58,7 @@ test: all bin/ktest
 	python3 tests/parity.py build/tiny.uvs --bin bin/decoder
 	python3 tests/parity.py build/tiny-q8.uvs --bin bin/decoder
 	python3 tests/parity.py build/tiny-q4.uvs --bin bin/decoder
+	python3 tests/m5test.py
 	@if [ -f "$(TOKJSON)" ]; then \
 	    $(MAKE) build/tokenizer.uvt && python3 tests/toktest.py; \
 	else \
@@ -66,6 +67,9 @@ test: all bin/ktest
 
 test-tok: bin/tokenizer build/tokenizer.uvt
 	python3 tests/toktest.py
+
+test-m5: bin/decoder build/tiny.uvs
+	python3 tests/m5test.py
 
 test-f32: build/tiny.uvs bin/run_decoder
 	python3 tests/parity.py build/tiny.uvs

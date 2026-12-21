@@ -2,8 +2,8 @@
 """End-to-end Unlimited-SVG run with the bare-metal decoder.
 
   image -> Part A (DeepEncoder, CPU reference) -> vectors(.npy)
-        -> prompt.bin -> bin/decoder (pure NASM) -> u32 tokens
-        -> tokenizer decode -> output.txt / output.svg
+        -> prompt.bin -> bin/decoder (pure NASM)
+        -> u32 tokens + streamed output.txt + direct output.svg
 
 Usage:
   python3 tools/e2e.py --image assets/circles.png \
@@ -39,6 +39,10 @@ def main():
     ap.add_argument("--size", type=int, default=2048,
                     help="Part A square input size (1024 -> 273 vectors, 2048 -> 1057)")
     ap.add_argument("--max-new", type=int, default=4096)
+    ap.add_argument("--temperature", type=float, default=None)
+    ap.add_argument("--top-p", type=float, default=None)
+    ap.add_argument("--no-repeat-ngram", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--suffix", default=" SVG:")
     ap.add_argument("--out-dir", default=os.path.join(ROOT, "build", "e2e"))
     ap.add_argument("--reuse-vectors", action="store_true")
@@ -59,10 +63,19 @@ def main():
     run([sys.executable, os.path.join(HERE, "make_prompt.py"),
          "--vectors", vec, "--tok", a.tok,
          "--suffix", a.suffix, "--out", prompt])
-    run([decoder, a.uvs, prompt, tokens, str(a.max_new)])
-    run([sys.executable, os.path.join(HERE, "detok.py"),
-         tokens, "--tok", a.tok, "--out", txt])
+    dec = [decoder, a.uvs, prompt, tokens, str(a.max_new),
+           "--tok", a.tok, "--text", txt, "--svg", svg_path, "--skip-special"]
+    if a.temperature is not None:
+        dec += ["--temperature", str(a.temperature)]
+    if a.top_p is not None:
+        dec += ["--top-p", str(a.top_p)]
+    if a.no_repeat_ngram:
+        dec += ["--no-repeat-ngram", str(a.no_repeat_ngram)]
+    if a.seed is not None:
+        dec += ["--seed", str(a.seed)]
+    run(dec)   # streams token ids, lossy UTF-8 text and the <svg> span
 
+    # Validate the streamed SVG (and rewrite it from output.txt).
     r = subprocess.run([sys.executable, os.path.join(HERE, "svg_extract.py"),
                         "--in", txt, "--out", svg_path], capture_output=True)
     if r.returncode == 0:

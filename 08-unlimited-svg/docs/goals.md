@@ -58,10 +58,11 @@ the vector contract (`docs/decoder-spec.md`).
   `bin/tokenizer` encodes/decodes with raw syscalls; `make_prompt.py`, `detok.py` and
   `svg_extract.py` no longer depend on host Python `tokenizers`; 13/13 golden/fuzz/
   corpus/decode/prompt/hygiene tests pass (`tests/toktest.py`).
-- **M5 — partly done:** greedy decode loop is implemented directly in `asm/decoder.asm`
-  (`bin/decoder model.uvs prompt.bin tokens.bin MAX_NEW`), stops on EOS or cap and keeps
-  the KV cache resident. Remaining: optional temperature/top-p, repetition controls,
-  streaming UTF-8 output and direct SVG file generation.
+- **M5 — done:** the in-process generation loop in `asm/decoder.asm` keeps the KV cache
+  resident and supports greedy default, temperature, nucleus top-p, no-repeat-ngram,
+  deterministic `--seed`, EOS stop and a hard 30k-token cap. With `--tok UVT1 --text out
+  --svg out.svg` it streams lossy UTF-8 text across token boundaries and writes the first
+  `<svg>...</svg>` span directly, all in the freestanding binary (11/11 M5 tests).
 - **M6 — next verification:** golden-logit comparison against HF Transformers (eager
   attention, BF16) on the same prompts/vectors; target top-1 agreement, top-5 overlap
   > 0.999 and logit cosine > 0.999 for q8_0/q4_0. End-to-end real-weight generation
@@ -105,8 +106,10 @@ the vector contract (`docs/decoder-spec.md`).
 
 ## Current verified state (2026-12-21)
 
-- `make test`: **42 PASS** — 11/11 kernel parity, 9/9 M2 C-harness decoder parity,
+- `make test`: **53 PASS** — 11/11 kernel parity, 9/9 M2 C-harness decoder parity,
   9/9 M3 pure-NASM engine parity (f32/q8_0/q4_0, max diff ~4–7e-7, argmax identical),
+  11/11 M5 sampler/streaming tests (greedy/EOS/cap, temperature seeds, top-p nucleus,
+  no-repeat-ngram incl. vector slots/all-banned, lossy UTF-8, direct SVG, static ELF),
   13/13 M4 tokenizer parity vs HF oracle (packer, fixed+fuzz encode, SVG corpus,
   decode/lossy UTF-8, prompt contracts, static ELF hygiene).
 - **Real checkpoint converted:** `baidu/Unlimited-SVG` safetensors → `uvs/decoder-q8.uvs`
