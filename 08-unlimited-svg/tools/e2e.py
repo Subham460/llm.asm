@@ -34,7 +34,8 @@ def main():
     ap.add_argument("--image", required=True)
     ap.add_argument("--safetensors", required=True)
     ap.add_argument("--uvs", required=True)
-    ap.add_argument("--tokenizer", default="/content/weights/tokenizer.json")
+    ap.add_argument("--tok", default=os.path.join(ROOT, "build", "tokenizer.uvt"),
+                    help="UVT1 tokenizer file (from tools/make_tok.py)")
     ap.add_argument("--size", type=int, default=2048,
                     help="Part A square input size (1024 -> 273 vectors, 2048 -> 1057)")
     ap.add_argument("--max-new", type=int, default=4096)
@@ -56,22 +57,18 @@ def main():
              "--model", a.safetensors, "--image", a.image,
              "--size", str(a.size), "--out", vec])
     run([sys.executable, os.path.join(HERE, "make_prompt.py"),
-         "--vectors", vec, "--tokenizer", a.tokenizer,
+         "--vectors", vec, "--tok", a.tok,
          "--suffix", a.suffix, "--out", prompt])
     run([decoder, a.uvs, prompt, tokens, str(a.max_new)])
     run([sys.executable, os.path.join(HERE, "detok.py"),
-         tokens, "--tokenizer", a.tokenizer, "--out", txt])
+         tokens, "--tok", a.tok, "--out", txt])
 
-    raw = open(txt, encoding="utf-8").read()
-    m = re.search(r"<svg\b.*?</svg>", raw, re.DOTALL)
-    if m:
-        open(svg_path, "w", encoding="utf-8").write(m.group())
-        print(f"wrote {svg_path} ({len(m.group())} chars)")
-        import xml.etree.ElementTree as ET
-        ET.fromstring(m.group())
-        print("SVG is well-formed XML")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "svg_extract.py"),
+                        "--in", txt, "--out", svg_path], capture_output=True)
+    if r.returncode == 0:
+        print(f"wrote {svg_path} (well-formed XML)")
     else:
-        print("no complete <svg>...</svg> found in output.txt")
+        print(r.stderr.decode("utf-8", "replace").strip())
 
 
 if __name__ == "__main__":

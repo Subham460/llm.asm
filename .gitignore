@@ -2,6 +2,7 @@
 .env
 *.o
 *.bin
+!08-unlimited-svg/output/e2e-circles/tokens.bin
 *.asmbin
 *.gguf
 *.safetensors

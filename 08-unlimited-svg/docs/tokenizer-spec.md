@@ -1,6 +1,6 @@
 # M4 — own DeepSeek byte-level BPE tokenizer (UVT1)
 
-Status: **design + test plan written before implementation**
+Status: **implemented and verified** (13/13 `tests/toktest.py` against the HF oracle)
 
 This document fixes the contract for the own tokenizer/detokenizer used by Part B.
 The Python `tokenizers` package is only allowed as a **test oracle**; production
@@ -91,9 +91,11 @@ The packer and NASM use the same formula.
 
 ## Detokenizing
 
-For each little-endian `u32` id: skip out-of-range ids with an error; if
+For each little-endian `u32` id: reject out-of-range ids with an error; if
 `--skip-special` and the id's `special` flag is set, skip it; otherwise append
-that id's raw bytes.
+that id's raw bytes. The concatenated byte stream is then transcoded to valid
+UTF-8 with U+FFFD replacement (lossy, matching `tokenizers` ByteLevel decode),
+so incomplete/malformed multi-byte sequences never produce invalid output.
 
 ## Test plan (`tests/toktest.py`, written before implementation)
 

@@ -3,10 +3,11 @@ CC ?= gcc
 NASMFLAGS ?= -f elf64
 CFLAGS ?= -O2 -Wall -Wextra -std=c11
 LDLIBS ?= -lm
+TOKJSON ?= /content/weights/tokenizer.json
 
-.PHONY: all test clean synth
+.PHONY: all test test-tok clean synth
 
-all: bin/run_decoder bin/decoder build/tiny.uvs build/tiny-q8.uvs build/tiny-q4.uvs
+all: bin/run_decoder bin/decoder bin/tokenizer build/tiny.uvs build/tiny-q8.uvs build/tiny-q4.uvs
 
 build bin:
 	mkdir -p $@
@@ -26,6 +27,16 @@ bin/run_decoder: build/kernels.o build/run_decoder.o | bin
 # M3 freestanding engine: raw syscalls only, no libc / dynamic linker
 bin/decoder: build/decoder.o build/kernels.o | bin
 	ld -o $@ $^
+
+# M4 freestanding tokenizer/detokenizer (raw syscalls only, static ELF)
+build/tokenizer.o: asm/tokenizer.asm | build
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+bin/tokenizer: build/tokenizer.o | bin
+	ld -o $@ $^
+
+build/tokenizer.uvt: tools/make_tok.py $(TOKJSON) | build
+	python3 tools/make_tok.py --json $(TOKJSON) --out $@
 
 bin/ktest: tests/ktest.c build/kernels.o | bin
 	$(CC) $(CFLAGS) -o $@ tests/ktest.c build/kernels.o $(LDLIBS)
@@ -47,6 +58,14 @@ test: all bin/ktest
 	python3 tests/parity.py build/tiny.uvs --bin bin/decoder
 	python3 tests/parity.py build/tiny-q8.uvs --bin bin/decoder
 	python3 tests/parity.py build/tiny-q4.uvs --bin bin/decoder
+	@if [ -f "$(TOKJSON)" ]; then \
+	    $(MAKE) build/tokenizer.uvt && python3 tests/toktest.py; \
+	else \
+	    echo "SKIP toktest: $(TOKJSON) not found"; \
+	fi
+
+test-tok: bin/tokenizer build/tokenizer.uvt
+	python3 tests/toktest.py
 
 test-f32: build/tiny.uvs bin/run_decoder
 	python3 tests/parity.py build/tiny.uvs

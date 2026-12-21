@@ -52,10 +52,12 @@ the vector contract (`docs/decoder-spec.md`).
 
 - **M0–M3 — done:** architecture spec, UVS1 converter, synthetic model, NASM kernels,
   full decoder forward parity, freestanding pure-NASM engine `asm/decoder.asm`.
-- **M4 — next:** offline tokenizer/detokenizer. Pack the 129,280-token byte-level BPE
-  vocab, merges and added specials (`bos=0`, `eos=1`, `pad=2`, `<image>=128815`) into a
-  binary table; implement BPE encode/decode in our own code; remove the host Python
-  `tokenizers` dependency from prompt assembly and SVG decoding; golden token-id tests.
+- **M4 — done:** offline tokenizer/detokenizer. `tools/make_tok.py` packs the
+  128,827-token byte-level BPE vocab, merges and added specials (`bos=0`, `eos=1`,
+  `pad=2`, `<image>=128815`) into a documented `UVT1` binary; freestanding NASM
+  `bin/tokenizer` encodes/decodes with raw syscalls; `make_prompt.py`, `detok.py` and
+  `svg_extract.py` no longer depend on host Python `tokenizers`; 13/13 golden/fuzz/
+  corpus/decode/prompt/hygiene tests pass (`tests/toktest.py`).
 - **M5 — partly done:** greedy decode loop is implemented directly in `asm/decoder.asm`
   (`bin/decoder model.uvs prompt.bin tokens.bin MAX_NEW`), stops on EOS or cap and keeps
   the KV cache resident. Remaining: optional temperature/top-p, repetition controls,
@@ -103,8 +105,10 @@ the vector contract (`docs/decoder-spec.md`).
 
 ## Current verified state (2026-12-21)
 
-- `make test`: **29 PASS** — 11/11 kernel parity, 9/9 M2 C-harness decoder parity,
-  9/9 M3 pure-NASM engine parity (f32/q8_0/q4_0, max diff ~4–7e-7, argmax identical).
+- `make test`: **42 PASS** — 11/11 kernel parity, 9/9 M2 C-harness decoder parity,
+  9/9 M3 pure-NASM engine parity (f32/q8_0/q4_0, max diff ~4–7e-7, argmax identical),
+  13/13 M4 tokenizer parity vs HF oracle (packer, fixed+fuzz encode, SVG corpus,
+  decode/lossy UTF-8, prompt contracts, static ELF hygiene).
 - **Real checkpoint converted:** `baidu/Unlimited-SVG` safetensors → `uvs/decoder-q8.uvs`
   (2236 tensors, 3.12 GB, Q8_0).
 - **Real end-to-end result:** `assets/circles.png` (three overlapping coloured circles)
@@ -118,8 +122,8 @@ the vector contract (`docs/decoder-spec.md`).
 ## Explicit non-claims / known gaps
 
 - Part A is currently a PyTorch CPU reference, **not yet pure NASM/GPU**.
-- Prompt tokenization/detokenization currently uses the HF `tokenizer.json` through the
-  host Python `tokenizers` package, not our own tokenizer yet.
+- The own tokenizer (M4) is complete for UTF-8 text input; invalid raw UTF-8 bytes
+  in the encoder are treated per-byte rather than rejected.
 - HF golden-logit parity on real weights has not been run (the real circle test is an
   end-to-end semantic check; synthetic tests verify the math).
 - CPU decoder is single-threaded and scalar/AVX2; ~100 ms per token on the q8_0 model on

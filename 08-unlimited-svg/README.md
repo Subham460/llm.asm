@@ -9,7 +9,7 @@ The work is split at the **vector contract** of the model:
 | Part | Scope | Status |
 |---|---|---|
 | **A — image → vectors** | image preprocess → SAM-ViT-B → CLIP-L/14 → neck → projector → 1057×1280 embeddings | CPU/PyTorch reference implemented (`tools/partA_torch.py`), verified against the official DeepEncoder (see `build/e2e` notes); pure-NASM/GPU kernels still todo |
-| **B — vectors → SVG** | 12-layer decoder (Llama-MHA + DeepSeek MoE), tokenizer, greedy loop, SVG text | **this repo**: NASM kernels, synthetic parity, freestanding pure-NASM decoder, real q8_0 weights converted and end-to-end SVG generated. Own tokenizer / HF logit parity / GPU next |
+| **B — vectors → SVG** | 12-layer decoder (Llama-MHA + DeepSeek MoE), tokenizer, greedy loop, SVG text | **this repo**: NASM kernels, synthetic parity, freestanding pure-NASM decoder and tokenizer, real q8_0 weights converted and end-to-end SVG generated. HF logit parity / GPU next |
 
 Everything in `docs/` is derived from the actual HF checkpoint/config/code, not from
 memory: `docs/decoder-spec.md`, `docs/uvs-format.md`, `docs/partA-vision.md`,
@@ -63,23 +63,32 @@ asm/kernels.asm        AVX2+FMA+F16C NASM kernels: gemv f32/q8_0/q4_0, rmsnorm, 
 asm/decoder.asm        M3 freestanding engine: _start, raw syscalls, sequential UVS1
                        loader, cfg parser, RoPE (x87 trig), causal attention + KV cache,
                        layer/MoE orchestration, lm_head -> bin/decoder (static, no libc)
+asm/tokenizer.asm      M4 freestanding tokenizer/detokenizer over UVT1 -> bin/tokenizer
 src/run_decoder.c      M2 host harness (libc + mmap C orchestration), kept as reference
 tools/uvs.py           UVS1 container read/write, Q8_0 / Q4_0 block quant, numpy dequant
 tools/convert_uvs.py   safetensors -> UVS1 converter (decoder / vision / all parts)
 tools/make_synth.py    synthetic model in checkpoint naming scheme
+tools/make_tok.py      tokenizer.json -> UVT1 binary packer (stdlib only)
 tools/partA_torch.py   Part A DeepEncoder reference (PyTorch CPU): image -> vectors.npy
-tools/make_prompt.py   vectors.npy + tokenizer suffix -> decoder .prompt binary
-tools/detok.py         generated u32 token ids -> text
+tools/make_prompt.py   vectors.npy + UVT1 tokenizer suffix -> decoder .prompt binary
+tools/detok.py         generated u32 token ids -> text via bin/tokenizer
+tools/svg_extract.py   extract first complete <svg>...</svg> + XML well-formedness check
 tools/e2e.py           end-to-end driver (image -> SVG)
 tests/ktest.py|.c     per-kernel parity vs numpy
 tests/parity.py        end-to-end decoder parity vs numpy reference
-docs/                  verified architecture, container format, Part A notes, milestones
+tests/toktest.py       tokenizer parity vs HF tokenizers (oracle only)
+docs/                  verified architecture, container/tokenizer formats, Part A notes, milestones
 ```
 
 ## Quick start
 
 ```sh
-make test                              # build kernels + synth models + run parity
+make test                              # build everything + run kernels/parity/tokenizer tests
+
+# own tokenizer (needs tokenizer.json; tests use HF only as an oracle)
+python3 tools/make_tok.py --json /content/weights/tokenizer.json --out build/tokenizer.uvt
+./bin/tokenizer build/tokenizer.uvt encode in.txt ids.bin
+./bin/tokenizer build/tokenizer.uvt decode ids.bin out.txt --skip-special
 
 # real weights (needs the 6.7 GB checkpoint; ~2.9 GB output at q8_0, ~1.54 GiB at q4_0)
 python3 tools/convert_uvs.py --in /path/to/Unlimited-SVG --out uvs/decoder-q8.uvs \
@@ -120,9 +129,10 @@ no libc.
   separator and matched the official DeepEncoder f32 output (1024 input, max diff 1.94e-5).
   At 2048 the SAM global attention is chunked over queries so it fits CPU RAM (~6 min on
   2 cores).
-* **Tokenizer (M4)** uses the HF `tokenizer.json` via `tokenizers` in the host-side
-  `make_prompt.py` / `detok.py`; the model forward and greedy decode loop are our pure
-  NASM engine. An offline vocab/merges binary + own tokenizer is still todo.
+* **Tokenizer (M4)** is **done**: `tools/make_tok.py` packs `UVT1`, the freestanding
+  NASM `bin/tokenizer` encodes/decodes with lossy UTF-8 output, and
+  `make_prompt.py` / `detok.py` / `svg_extract.py` no longer use HF `tokenizers`
+  (13/13 `tests/toktest.py` PASS vs. the HF oracle).
 * **Sampler (M5)**: greedy argmax only; temperature/top-p/no-repeat-ngram options not yet
   implemented. The generation loop is in `asm/decoder.asm` (it stops on EOS / MAX_NEW).
 * **HF-logit parity (M6)** on real weights has not been run (this sandbox has no GPU and

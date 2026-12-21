@@ -5,6 +5,7 @@ Design/test plan: docs/tokenizer-spec.md.  The `tokenizers` package is imported
 here only as the golden oracle; production tools use bin/tokenizer + UVT1.
 """
 import argparse
+import json
 import os
 import random
 import struct
@@ -65,6 +66,20 @@ def decode_own(binpath, uvt, ids, work, skip_special=False):
     if r.returncode != 0:
         return None, r.stderr.decode("utf-8", "replace")
     return open(outp, "rb").read(), ""
+
+
+def bytes_to_unicode():
+    bs = (list(range(ord("!"), ord("~") + 1)) +
+          list(range(ord("¡"), ord("¬") + 1)) +
+          list(range(ord("®"), ord("ÿ") + 1)))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {b: chr(c) for b, c in zip(bs, cs)}
 
 
 def main():
@@ -198,6 +213,33 @@ def main():
             if not ok:
                 break
         check("decode parity (skip_special both ways)", ok, detail)
+
+    # ---- 4b. lossy UTF-8 decode of arbitrary raw byte tokens
+    d = json.load(open(a.json, encoding="utf-8"))
+    vocab = d["model"]["vocab"]
+    b2u = bytes_to_unicode()
+    bid = [vocab[b2u[b]] for b in range(256)]
+    bad_seqs = [
+        [0x80], [0xBF], [0xC0, 0x80], [0xC2], [0xE2, 0x82],
+        [0xE2, 0x82, 0x41], [0xE0, 0x80, 0x80], [0xED, 0xA0, 0x80],
+        [0xF0, 0x9F, 0x98], [0xF0, 0x82, 0x82, 0xAC], [0xF4, 0x90, 0x80, 0x80],
+        [0xFF], [0xC3, 0xA9, 0x80, 0xE2, 0x82, 0xAC], [0xF0, 0x9F, 0x98, 0x80],
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        ok = True
+        detail = ""
+        for raw in bad_seqs:
+            ids = [bid[b] for b in raw]
+            for skip in (False, True):
+                exp = tokjson.decode(ids, skip_special_tokens=skip).encode("utf-8")
+                got, err = decode_own(a.bin, a.uvt, ids, td, skip_special=skip)
+                if got != exp:
+                    ok = False
+                    detail = f"bytes={bytes(raw)!r} got={got!r} exp={exp!r} {err}"
+                    break
+            if not ok:
+                break
+        check("lossy UTF-8 decode (invalid byte tokens)", ok, detail)
 
     # ---- 5. real generated tokens -> own decode = HF decode
     tp = os.path.join(ROOT, "output/e2e-circles/tokens.bin")

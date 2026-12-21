@@ -320,6 +320,8 @@ getcp:
     shl     eax, 6
     and     ecx, 0x3F
     or      eax, ecx
+    cmp     eax, 0x80
+    jb      .one
     mov     edx, 2
     ret
 .three:
@@ -343,6 +345,13 @@ getcp:
     or      eax, ecx
     and     r9d, 0x3F
     or      eax, r9d
+    cmp     eax, 0x800
+    jb      .one
+    cmp     eax, 0xD800
+    jb      .three_ok
+    cmp     eax, 0xDFFF
+    jbe     .one
+.three_ok:
     mov     edx, 3
     ret
 .four:
@@ -374,9 +383,14 @@ getcp:
     or      eax, r9d
     and     r10d, 0x3F
     or      eax, r10d
+    cmp     eax, 0x10000
+    jb      .one
+    cmp     eax, 0x10FFFF
+    ja      .one
     mov     edx, 4
     ret
 .one:
+    movzx   eax, byte [rdi]
     mov     edx, 1
     ret
 
@@ -795,7 +809,6 @@ p3_match:
 .a5_loop:
     cmp     r14, r13
     jae     .a5_end
-    mov     rbx, r14
     mov     rdi, r14
     mov     rsi, r13
     call    getcp
@@ -803,6 +816,7 @@ p3_match:
     call    cls_get
     test    eax, C_SPACE
     jz      .a5_end
+    mov     rbx, r14                ; start of the last whitespace codepoint
     add     r14, rcx
     jmp     .a5_loop
 .a5_end:
