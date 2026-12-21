@@ -1,0 +1,139 @@
+# unlimited-svg-asm
+
+Zero-bloat, libc-free-friendly port of **`baidu/Unlimited-SVG`** (DeepEncoder + 0.5B-active
+MoE decoder, 3.34B params, redraws any image as SVG) toward pure x86-64 NASM / bare metal,
+in the spirit of `alesha-pro/llm.asm`.
+
+The work is split at the **vector contract** of the model:
+
+| Part | Scope | Status |
+|---|---|---|
+| **A — image → vectors** | image preprocess → SAM-ViT-B → CLIP-L/14 → neck → projector → 1057×1280 embeddings | CPU/PyTorch reference implemented (`tools/partA_torch.py`), verified against the official DeepEncoder (see `build/e2e` notes); pure-NASM/GPU kernels still todo |
+| **B — vectors → SVG** | 12-layer decoder (Llama-MHA + DeepSeek MoE), tokenizer, greedy loop, SVG text | **this repo**: NASM kernels, synthetic parity, freestanding pure-NASM decoder, real q8_0 weights converted and end-to-end SVG generated. Own tokenizer / HF logit parity / GPU next |
+
+Everything in `docs/` is derived from the actual HF checkpoint/config/code, not from
+memory: `docs/decoder-spec.md`, `docs/uvs-format.md`, `docs/partA-vision.md`,
+`docs/milestones.md`, and the mission/roadmap in `docs/goals.md`.
+
+## What is verified right now
+
+```
+$ make test
+PASS gemv_f32  ... PASS argmax            (11/11 kernels, max diff <= 2.4e-7 vs numpy)
+[PASS] tokens-L4      max|diff|=5.96e-07  argmax got=82 exp=82      (f32 model)
+[PASS] tokens-L6      max|diff|=4.77e-07  argmax got=110 exp=110
+[PASS] mixed-vec+tok  max|diff|=5.96e-07  argmax got=141 exp=141
+... same for q8_0 and q4_0 quantised weights (9/9 decoder cases, diff <= 7.2e-7)
+$ file bin/decoder
+bin/decoder: ELF 64-bit LSB executable, x86-64, statically linked   (no libc, no ld.so)
+$ python3 tests/parity.py build/tiny-q8.uvs --bin bin/decoder    # M3 pure-NASM engine
+[PASS] ... max|diff|<=1.4e-07  (9/9 across f32/q8_0/q4_0)
+```
+
+The synthetic model (`tools/make_synth.py`) uses the **exact checkpoint tensor names,
+layer roles and math** with tiny dims (hidden 64, 2 layers: dense + MoE 8 experts top-2 +
+shared, vocab 256), so parity is meaningful without the 6.7 GB download. Prompts can be
+token ids, raw f32 vectors, or a mix — the same contract Part A hands to Part B (1057
+image vectors + `" SVG:"` tokens).
+
+### Real-checkpoint end-to-end run (done)
+
+With the real `baidu/Unlimited-SVG` safetensors converted to `uvs/decoder-q8.uvs`
+(2236 tensors, 3.12 GB) and `assets/circles.png` (three overlapping coloured circles):
+
+```
+image (2048x2048) -> tools/partA_torch.py -> 1057 x 1280 vectors
+  -> tools/make_prompt.py -> [bos] + 1057 vectors + toks(" SVG:")
+  -> ./bin/decoder uvs/decoder-q8.uvs prompt.bin tokens.bin 12000   (pure NASM, greedy)
+  -> tools/detok.py -> output/e2e-circles/output.svg
+```
+
+The engine stopped on EOS after **218 tokens** and produced a well-formed SVG containing
+the white background and three paths with the expected colours/centres
+(`#ed6b6c`, `#6bcd80`, `#708bf2`; centres ~(513,361), (365,619), (659,621), r≈249).
+Artifacts: `output/e2e-circles/{input.png,output.svg,output.txt,tokens.bin}`.
+Part A reference parity check (PyTorch vs the official `deepencoder.py` model, f32, 1024
+input): max|diff| 1.94e-5, mean 2.2e-7, min row cosine 0.9999998.
+
+## Layout
+
+```
+asm/kernels.asm        AVX2+FMA+F16C NASM kernels: gemv f32/q8_0/q4_0, rmsnorm, silu_mul,
+                       add, embed_row, softmax, topk, argmax, internal expf (no libc)
+asm/decoder.asm        M3 freestanding engine: _start, raw syscalls, sequential UVS1
+                       loader, cfg parser, RoPE (x87 trig), causal attention + KV cache,
+                       layer/MoE orchestration, lm_head -> bin/decoder (static, no libc)
+src/run_decoder.c      M2 host harness (libc + mmap C orchestration), kept as reference
+tools/uvs.py           UVS1 container read/write, Q8_0 / Q4_0 block quant, numpy dequant
+tools/convert_uvs.py   safetensors -> UVS1 converter (decoder / vision / all parts)
+tools/make_synth.py    synthetic model in checkpoint naming scheme
+tools/partA_torch.py   Part A DeepEncoder reference (PyTorch CPU): image -> vectors.npy
+tools/make_prompt.py   vectors.npy + tokenizer suffix -> decoder .prompt binary
+tools/detok.py         generated u32 token ids -> text
+tools/e2e.py           end-to-end driver (image -> SVG)
+tests/ktest.py|.c     per-kernel parity vs numpy
+tests/parity.py        end-to-end decoder parity vs numpy reference
+docs/                  verified architecture, container format, Part A notes, milestones
+```
+
+## Quick start
+
+```sh
+make test                              # build kernels + synth models + run parity
+
+# real weights (needs the 6.7 GB checkpoint; ~2.9 GB output at q8_0, ~1.54 GiB at q4_0)
+python3 tools/convert_uvs.py --in /path/to/Unlimited-SVG --out uvs/decoder-q8.uvs \
+        --part decoder --dtype q8_0
+./bin/decoder uvs/decoder-q8.uvs prompt.bin logits.bin     # one-shot last-position logits
+./bin/decoder uvs/decoder-q8.uvs prompt.bin tokens.bin 12000   # greedy decode -> u32 ids
+# or ./bin/run_decoder for the M2 C/libc harness
+
+# full pipeline with the CPU Part A reference (requires /content/weights/tokenizer.json)
+python3 tools/e2e.py --image assets/circles.png \
+        --safetensors /content/weights/model.safetensors \
+        --uvs uvs/decoder-q8.uvs --size 2048 --max-new 12000 \
+        --out-dir output/e2e-circles
+```
+
+`prompt.bin`: `u32 n_pos`, then per position `u32 kind` + (`u32 token_id` for kind 0, or
+`f32[1280]` for kind 1). See `docs/uvs-format.md`. In generation mode `MAX_NEW > 0` the
+engine writes a stream of little-endian `u32` token ids (including the final EOS) instead
+of logits; EOS is token 1 and stops generation. `bin/decoder` remains fully static with
+no libc.
+
+## Verified model facts that shaped the port
+
+* `use_mla: false` → attention is **plain Llama-style full MHA** (10 heads × 128), *not*
+  MLA; DeepSeek-V2 shows up only in the MoE FFN (64 routed experts, **top-6**, **raw
+  softmax weights — not renormalised** — plus 2 shared experts = one 1792-wide MLP).
+* `lm_head` is **untied** (`tie_word_embeddings` default false) and the vocab is 129,280.
+* Layer 0 is dense (intermediate 6848); layers 1–11 are MoE (intermediate 896).
+* Decoder-only footprint: 10.93 GiB f32, **2.90 GiB q8_0**, **1.54 GiB q4_0**.
+* Active params per token ≈ 0.574 B → ~320 MB weight reads/token at q4_0.
+* KV cache at 32768 positions: 2.0 GiB (fp16). `image_newline` and `view_seperator` are
+  part of the Part A → Part B vector contract (1057 = 32×33+1 rows of 1280).
+
+## Known gaps / honest caveats
+
+* **Part A** is currently a PyTorch CPU reference (`tools/partA_torch.py`), not yet pure
+  NASM/GPU; it implements preprocess + SAM-ViT-B + CLIP-L/14 + neck + projector + newline/
+  separator and matched the official DeepEncoder f32 output (1024 input, max diff 1.94e-5).
+  At 2048 the SAM global attention is chunked over queries so it fits CPU RAM (~6 min on
+  2 cores).
+* **Tokenizer (M4)** uses the HF `tokenizer.json` via `tokenizers` in the host-side
+  `make_prompt.py` / `detok.py`; the model forward and greedy decode loop are our pure
+  NASM engine. An offline vocab/merges binary + own tokenizer is still todo.
+* **Sampler (M5)**: greedy argmax only; temperature/top-p/no-repeat-ngram options not yet
+  implemented. The generation loop is in `asm/decoder.asm` (it stops on EOS / MAX_NEW).
+* **HF-logit parity (M6)** on real weights has not been run (this sandbox has no GPU and
+  no spare RAM for both BF16 models); real-weight end-to-end output is semantically exact
+  for the circle test, and synthetic parity covers the math. GPU kernels (M7) are todo.
+* M3 engine is a single-threaded scalar/AVX2 CPU path (attention dot/axpy are AVX2, RoPE
+  scalar), ~100 ms/token for the real q8_0 model; 2048 prefill (1060 positions) ≈ 2 min.
+* Weights are read sequentially into a heap arena (RAM ≈ file size: 3.1 GB at q8_0,
+  1.5 GiB at q4_0) and the whole q8_0 file was converted and run successfully here;
+  persistent cross-process KV cache / GPU offload is future work.
+* `uvs_topk` breaks ties by lowest index (matches the numpy reference; torch.topk order
+  does not matter because expert outputs are summed).
+* `llm.asm` upstream is MITNC-1.0; this is a standalone independent implementation of
+  the model architecture (model weights/licence: MIT per the HF card).
