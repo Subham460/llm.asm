@@ -3,3 +3,5 @@ bin/
 __pycache__/
 *.pyc
 uvs/
+# Part A baseline handoff vectors (regenerate with tools/partA_bench.py)
+output/partA-baseline/**/vectors.npy
