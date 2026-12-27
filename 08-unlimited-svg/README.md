@@ -59,7 +59,7 @@ input): max|diff| 1.94e-5, mean 2.2e-7, min row cosine 0.9999998.
 ## Layout
 
 ```
-asm/kernels.asm        AVX2+FMA+F16C NASM kernels: gemv f32/q8_0/q4_0, rmsnorm, silu_mul,
+asm/kernels.asm        AVX2+FMA+F16C NASM kernels: gemv f32/q8_0/q4_0/q4_0x, rmsnorm, silu_mul,
                        add, embed_row, softmax, topk, argmax, internal expf (no libc)
 asm/decoder.asm        M3+M5 freestanding engine: _start, raw syscalls, sequential UVS1
                        loader, cfg parser, RoPE, causal attention + KV cache, layer/MoE
@@ -67,7 +67,7 @@ asm/decoder.asm        M3+M5 freestanding engine: _start, raw syscalls, sequenti
                        bin/decoder (static, no libc)
 asm/tokenizer.asm      M4 freestanding tokenizer/detokenizer over UVT1 -> bin/tokenizer
 src/run_decoder.c      M2 host harness (libc + mmap C orchestration), kept as reference
-tools/uvs.py           UVS1 container read/write, Q8_0 / Q4_0 block quant, numpy dequant
+tools/uvs.py           UVS1 container read/write, Q8_0 / Q4_0 / Q4_0X quant, numpy dequant
 tools/convert_uvs.py   safetensors -> UVS1 converter (decoder / vision / all parts)
 tools/make_synth.py    synthetic model in checkpoint naming scheme
 tools/make_tok.py      tokenizer.json -> UVT1 binary packer (stdlib only)
@@ -93,9 +93,9 @@ python3 tools/make_tok.py --json /content/weights/tokenizer.json --out build/tok
 ./bin/tokenizer build/tokenizer.uvt encode in.txt ids.bin
 ./bin/tokenizer build/tokenizer.uvt decode ids.bin out.txt --skip-special
 
-# real weights (needs the 6.7 GB checkpoint; ~2.9 GB output at q8_0, ~1.54 GiB at q4_0)
-python3 tools/convert_uvs.py --in /path/to/Unlimited-SVG --out uvs/decoder-q8.uvs \
-        --part decoder --dtype q8_0
+# real weights (needs the 6.7 GB checkpoint; ~2.90 GiB at q8_0, ~1.49 GiB at q4_0x)
+python3 tools/convert_uvs.py --in /path/to/Unlimited-SVG --out uvs/decoder-q4x.uvs \
+        --part decoder --dtype q4_0x
 ./bin/decoder uvs/decoder-q8.uvs prompt.bin logits.bin     # one-shot last-position logits
 ./bin/decoder uvs/decoder-q8.uvs prompt.bin tokens.bin 30000   # greedy decode -> u32 ids
 # M5 sampling + direct streaming text / SVG (tokenizer required for --text/--svg):
@@ -125,8 +125,9 @@ no libc.
   softmax weights — not renormalised** — plus 2 shared experts = one 1792-wide MLP).
 * `lm_head` is **untied** (`tie_word_embeddings` default false) and the vocab is 129,280.
 * Layer 0 is dense (intermediate 6848); layers 1–11 are MoE (intermediate 896).
-* Decoder-only footprint: 10.93 GiB f32, **2.90 GiB q8_0**, **1.54 GiB q4_0**.
-* Active params per token ≈ 0.574 B → ~320 MB weight reads/token at q4_0.
+* Decoder-only footprint: 10.93 GiB f32, **2.90 GiB q8_0**, **1.54 GiB q4_0**, **1.49 GiB q4_0x**.
+* Active params per token ≈ 0.574 B → ~320 MB weight reads/token at q4_0, ~298 MB at q4_0x
+  (block-128 SoA with Q8_0 embeddings).
 * KV cache at 32768 positions: 2.0 GiB (fp16). `image_newline` and `view_seperator` are
   part of the Part A → Part B vector contract (1057 = 32×33+1 rows of 1280).
 
@@ -149,11 +150,13 @@ no libc.
 * **HF-logit parity (M6)** on real weights has not been run (this sandbox has no GPU and
   no spare RAM for both BF16 models); real-weight end-to-end output is semantically exact
   for the circle test, and synthetic parity covers the math. GPU kernels (M7) are todo.
-* M3 engine is a single-threaded scalar/AVX2 CPU path (attention dot/axpy are AVX2, RoPE
-  scalar), ~100 ms/token for the real q8_0 model; 2048 prefill (1060 positions) ≈ 2 min.
-* Weights are read sequentially into a heap arena (RAM ≈ file size: 3.1 GB at q8_0,
-  1.5 GiB at q4_0) and the whole q8_0 file was converted and run successfully here;
-  persistent cross-process KV cache / GPU offload is future work.
+* M3 engine is a single-threaded AVX2/FMA CPU path (attention dot/axpy and softmax
+  vectorised, RoPE scalar). Measured on the 2.2 GHz Xeon sandbox with the real q4_0x
+  checkpoint: steady short-prompt decode ~31 tok/s (median), and on the 276-position
+  circles image prompt ~27–29 tok/s decode-only (~15 s wall for 495 prefill+decode
+  positions). Real q8_0 decode is ~3× slower. The weights are read sequentially into a
+  heap arena (RAM ≈ file size: 3.1 GB at q8_0, 1.5 GiB at q4_0x); persistent
+  cross-process KV cache / GPU offload is future work.
 * `uvs_topk` breaks ties by lowest index (matches the numpy reference; torch.topk order
   does not matter because expert outputs are summed).
 * `llm.asm` upstream is MITNC-1.0; this is a standalone independent implementation of

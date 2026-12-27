@@ -15,6 +15,7 @@ default rel
 extern uvs_gemv_f32
 extern uvs_gemv_q8_0
 extern uvs_gemv_q4_0
+extern uvs_gemv_q4_0x
 extern uvs_rmsnorm
 extern uvs_silu_mul
 extern uvs_add
@@ -23,6 +24,7 @@ extern uvs_softmax
 extern uvs_topk
 extern uvs_argmax
 extern uvs_expf
+extern uvs_exp_sub
 
 global _start
 
@@ -317,6 +319,19 @@ load_file:
     add     rdi, 16                 ; slack so callers can NUL-terminate
     call    heap_alloc
     mov     r14, rax
+    ; madvise(2MB-aligned interior, MADV_HUGEPAGE) for large buffers
+    cmp     r13, 0x200000
+    jb      .no_huge
+    lea     rdi, [r14 + 0x1fffff]
+    and     rdi, -0x200000
+    lea     rsi, [r14 + r13]
+    and     rsi, -0x200000
+    sub     rsi, rdi
+    jbe     .no_huge
+    mov     eax, 28                 ; madvise
+    mov     edx, 14                 ; MADV_HUGEPAGE
+    syscall
+.no_huge:
     xor     r15, r15
 .read:
     cmp     r15, r13
@@ -912,6 +927,8 @@ matvec:
     je      .q8
     cmp     eax, 4
     je      .q4
+    cmp     eax, 5
+    je      .q4x
     lea     rdi, [m_dtype]
     call    die
 .f32:
@@ -940,6 +957,15 @@ matvec:
     mov     ecx, [rbx + E_DIMS]
     mov     r8d, [rbx + E_DIMS + 4]
     call    uvs_gemv_q4_0
+    jmp     .ret
+.q4x:
+    mov     rdi, r9
+    mov     rsi, r12
+    mov     rdx, [rbx + E_OFF]
+    add     rdx, [model_buf]
+    mov     ecx, [rbx + E_DIMS]
+    mov     r8d, [rbx + E_DIMS + 4]
+    call    uvs_gemv_q4_0x
 .ret:
     pop     r12
     pop     rbx
@@ -1109,20 +1135,74 @@ zero_f32:
     vzeroupper
     ret
 
-; dot_f32(rdi=a, rsi=b, ecx=n) -> xmm0
+; dot_f32(rdi=a, rsi=b, ecx=n) -> xmm0  (4-way unrolled FMA)
 dot_f32:
     vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    vxorps  ymm4, ymm4, ymm4
+    vxorps  ymm5, ymm5, ymm5
+    vxorps  ymm6, ymm6, ymm6
+    vxorps  ymm7, ymm7, ymm7
     xor     eax, eax
     mov     edx, ecx
-    and     edx, -8
-.vec:
+    and     edx, -64
+.vec64:
     cmp     eax, edx
-    jae     .hsum
-    vmovups ymm1, [rdi + rax*4]
-    vfmadd231ps ymm0, ymm1, [rsi + rax*4]
+    jae     .vec32_setup
+    vmovups ymm8, [rdi + rax*4]
+    vfmadd231ps ymm0, ymm8, [rsi + rax*4]
+    vmovups ymm9, [rdi + rax*4 + 32]
+    vfmadd231ps ymm1, ymm9, [rsi + rax*4 + 32]
+    vmovups ymm8, [rdi + rax*4 + 64]
+    vfmadd231ps ymm2, ymm8, [rsi + rax*4 + 64]
+    vmovups ymm9, [rdi + rax*4 + 96]
+    vfmadd231ps ymm3, ymm9, [rsi + rax*4 + 96]
+    vmovups ymm8, [rdi + rax*4 + 128]
+    vfmadd231ps ymm4, ymm8, [rsi + rax*4 + 128]
+    vmovups ymm9, [rdi + rax*4 + 160]
+    vfmadd231ps ymm5, ymm9, [rsi + rax*4 + 160]
+    vmovups ymm8, [rdi + rax*4 + 192]
+    vfmadd231ps ymm6, ymm8, [rsi + rax*4 + 192]
+    vmovups ymm9, [rdi + rax*4 + 224]
+    vfmadd231ps ymm7, ymm9, [rsi + rax*4 + 224]
+    add     eax, 64
+    jmp     .vec64
+.vec32_setup:
+    mov     edx, ecx
+    and     edx, -32
+.vec32:
+    cmp     eax, edx
+    jae     .vec8_setup
+    vmovups ymm8, [rdi + rax*4]
+    vfmadd231ps ymm0, ymm8, [rsi + rax*4]
+    vmovups ymm9, [rdi + rax*4 + 32]
+    vfmadd231ps ymm1, ymm9, [rsi + rax*4 + 32]
+    vmovups ymm8, [rdi + rax*4 + 64]
+    vfmadd231ps ymm2, ymm8, [rsi + rax*4 + 64]
+    vmovups ymm9, [rdi + rax*4 + 96]
+    vfmadd231ps ymm3, ymm9, [rsi + rax*4 + 96]
+    add     eax, 32
+    jmp     .vec32
+.vec8_setup:
+    mov     edx, ecx
+    and     edx, -8
+.vec8:
+    cmp     eax, edx
+    jae     .combine
+    vmovups ymm8, [rdi + rax*4]
+    vfmadd231ps ymm0, ymm8, [rsi + rax*4]
     add     eax, 8
-    jmp     .vec
-.hsum:
+    jmp     .vec8
+.combine:
+    vaddps  ymm0, ymm0, ymm4
+    vaddps  ymm1, ymm1, ymm5
+    vaddps  ymm2, ymm2, ymm6
+    vaddps  ymm3, ymm3, ymm7
+    vaddps  ymm0, ymm0, ymm2
+    vaddps  ymm1, ymm1, ymm3
+    vaddps  ymm0, ymm0, ymm1
     vextractf128 xmm1, ymm0, 1
     vaddps  xmm0, xmm0, xmm1
     vhaddps xmm0, xmm0, xmm0
@@ -1144,15 +1224,35 @@ axpy_f32:
     vbroadcastss ymm2, xmm0
     xor     eax, eax
     mov     edx, ecx
+    and     edx, -32
+.vec32:
+    cmp     eax, edx
+    jae     .vec8_setup
+    vmovups ymm1, [rdi + rax*4]
+    vfmadd231ps ymm1, ymm2, [rsi + rax*4]
+    vmovups [rdi + rax*4], ymm1
+    vmovups ymm3, [rdi + rax*4 + 32]
+    vfmadd231ps ymm3, ymm2, [rsi + rax*4 + 32]
+    vmovups [rdi + rax*4 + 32], ymm3
+    vmovups ymm4, [rdi + rax*4 + 64]
+    vfmadd231ps ymm4, ymm2, [rsi + rax*4 + 64]
+    vmovups [rdi + rax*4 + 64], ymm4
+    vmovups ymm5, [rdi + rax*4 + 96]
+    vfmadd231ps ymm5, ymm2, [rsi + rax*4 + 96]
+    vmovups [rdi + rax*4 + 96], ymm5
+    add     eax, 32
+    jmp     .vec32
+.vec8_setup:
+    mov     edx, ecx
     and     edx, -8
-.vec:
+.vec8:
     cmp     eax, edx
     jae     .tail
     vmovups ymm1, [rdi + rax*4]
     vfmadd231ps ymm1, ymm2, [rsi + rax*4]
     vmovups [rdi + rax*4], ymm1
     add     eax, 8
-    jmp     .vec
+    jmp     .vec8
 .tail:
     cmp     eax, ecx
     jae     .done
@@ -1194,121 +1294,147 @@ scale_f32:
 
 ; ---------------------------------------------------------------- attention
 ; attention(rdi = l, esi = p, rdx = q, rcx = attnv_out)
-; causal MHA over KV cache entries 0..p for layer l (RoPE already applied)
+; Causal MHA over KV cache entries 0..p for layer l (RoPE already applied).
+; Token-major traversal keeps K/V row reads sequential; scores are laid out
+; [n_heads][kv_cap] for coalesced softmax and V accumulation.
 attention:
     push    rbx
     push    r12
     push    r13
     push    r14
     push    r15
-    sub     rsp, 64
+    sub     rsp, 128
     mov     dword [rsp + 0], edi    ; l
     mov     dword [rsp + 8], esi    ; p
     mov     [rsp + 16], rdx         ; q
     mov     [rsp + 24], rcx         ; out
-    xor     r13d, r13d              ; hh
-.head_loop:
-    cmp     r13d, [n_heads]
-    jae     .done
+    mov     eax, [n_heads]
+    mov     [rsp + 32], eax
     mov     eax, [hd]
-    imul    rax, r13
+    mov     [rsp + 36], eax
+    mov     eax, [hidden]
+    mov     [rsp + 40], eax
+    mov     eax, [kv_cap]
     shl     rax, 2
-    mov     r14, [rsp + 16]
-    add     r14, rax                ; qh
-    vmovss  xmm0, [dc_negbig]
-    vmovss  [rsp + 48], xmm0        ; best
-    xor     r12d, r12d              ; t
-.score_loop:
-    cmp     r12d, [rsp + 8]
-    ja      .scores_done
-    mov     eax, [rsp + 0]
+    mov     [rsp + 44], rax         ; score row stride (bytes)
+    mov     rax, [scores]
+    mov     [rsp + 80], rax         ; scores base
+    ; K/V layer base pointers
+    mov     eax, [rsp + 0]          ; l
     mov     ecx, [kv_cap]
     imul    rax, rcx
-    mov     ecx, r12d
-    add     rax, rcx
     mov     ecx, [hidden]
     imul    rax, rcx
-    mov     ecx, [hd]
-    mov     edx, r13d
-    imul    rdx, rcx
-    add     rax, rdx
     shl     rax, 2
-    mov     rbx, [kv_k]
-    add     rbx, rax                ; kt
-    mov     rdi, r14
-    mov     rsi, rbx
-    mov     ecx, [hd]
+    mov     rdx, [kv_k]
+    add     rdx, rax
+    mov     [rsp + 56], rdx
+    mov     rdx, [kv_v]
+    add     rdx, rax
+    mov     [rsp + 64], rdx
+
+    ; ---- 1) scores[h][t] = (q_h . K[t,h]) * scale, token-major K scan
+    mov     r14, [rsp + 56]         ; K row cursor
+    mov     r15, [rsp + 80]         ; scores + t*4
+    mov     r12, [rsp + 44]         ; score head stride
+    xor     r13d, r13d              ; t
+.score_t:
+    mov     r8, r15                 ; scores[h][t] cursor
+    mov     rdi, [rsp + 16]         ; q head cursor
+    mov     rsi, r14                ; K[t] head cursor
+    xor     r9d, r9d                ; h
+.score_h:
+    mov     ecx, [rsp + 36]         ; hd
     call    dot_f32
     vmulss  xmm0, xmm0, [f_scale]
-    mov     rax, [scores]
-    vmovss  [rax + r12*4], xmm0
-    vmovss  xmm1, [rsp + 48]
-    vmaxss  xmm1, xmm1, xmm0
-    vmovss  [rsp + 48], xmm1
-    inc     r12d
-    jmp     .score_loop
-.scores_done:
-    vxorps  xmm0, xmm0, xmm0
-    vmovss  [rsp + 52], xmm0        ; sum
-    xor     r12d, r12d
-.exp_loop:
-    cmp     r12d, [rsp + 8]
-    ja      .exp_done
-    mov     rax, [scores]
-    vmovss  xmm0, [rax + r12*4]
-    vsubss  xmm0, xmm0, [rsp + 48]
-    call    uvs_expf
-    mov     rax, [scores]
-    vmovss  [rax + r12*4], xmm0
-    vmovss  xmm1, [rsp + 52]
-    vaddss  xmm1, xmm1, xmm0
-    vmovss  [rsp + 52], xmm1
-    inc     r12d
-    jmp     .exp_loop
-.exp_done:
-    mov     eax, [hd]
-    imul    rax, r13
-    shl     rax, 2
-    mov     rbx, [rsp + 24]
-    add     rbx, rax                ; attn_h
-    mov     rdi, rbx
-    mov     ecx, [hd]
-    call    zero_f32
-    xor     r12d, r12d
-.acc_loop:
-    cmp     r12d, [rsp + 8]
-    ja      .acc_done
-    mov     eax, [rsp + 0]
-    mov     ecx, [kv_cap]
-    imul    rax, rcx
-    mov     ecx, r12d
-    add     rax, rcx
-    mov     ecx, [hidden]
-    imul    rax, rcx
-    mov     ecx, [hd]
-    mov     edx, r13d
-    imul    rdx, rcx
-    add     rax, rdx
-    shl     rax, 2
-    mov     rsi, [kv_v]
-    add     rsi, rax                ; v_t
-    mov     rax, [scores]
-    vmovss  xmm0, [rax + r12*4]
-    mov     rdi, rbx
-    mov     ecx, [hd]
-    call    axpy_f32
-    inc     r12d
-    jmp     .acc_loop
-.acc_done:
-    vmovss  xmm0, [dc_one]
-    vdivss  xmm0, xmm0, [rsp + 52]
-    mov     rdi, rbx
-    mov     ecx, [hd]
-    call    scale_f32
+    vmovss  [r8], xmm0
+    mov     eax, [rsp + 36]
+    shl     eax, 2                  ; hd bytes
+    add     rdi, rax
+    add     rsi, rax
+    add     r8, r12
+    inc     r9d
+    cmp     r9d, [rsp + 32]
+    jb      .score_h
+    mov     eax, [rsp + 40]
+    shl     eax, 2                  ; hidden row bytes
+    add     r14, rax
+    add     r15, 4
     inc     r13d
-    jmp     .head_loop
-.done:
-    add     rsp, 64
+    cmp     r13d, [rsp + 8]
+    jbe     .score_t
+
+    ; ---- 2) per-head softmax over t=0..p (in place in scores)
+    mov     r14, [rsp + 80]         ; head score base
+    mov     rbx, [rsp + 44]         ; score head stride
+    xor     r13d, r13d              ; h
+.exp_head:
+    vmovss  xmm0, [r14]
+    mov     r12d, 1
+.max_loop:
+    cmp     r12d, [rsp + 8]
+    ja      .max_done
+    vmaxss  xmm0, xmm0, [r14 + r12*4]
+    inc     r12d
+    jmp     .max_loop
+.max_done:
+    mov     rdi, r14
+    mov     esi, [rsp + 8]
+    inc     esi                     ; n = p + 1
+    call    uvs_exp_sub             ; xmm0 = sum, scores = exp(score-max)
+    vmovss  xmm1, [dc_one]
+    vdivss  xmm1, xmm1, xmm0
+    vmovss  [rsp + 72], xmm1        ; 1/sum
+    xor     r12d, r12d
+.norm_loop:
+    cmp     r12d, [rsp + 8]
+    ja      .norm_done
+    vmovss  xmm0, [r14 + r12*4]
+    vmulss  xmm0, xmm0, [rsp + 72]
+    vmovss  [r14 + r12*4], xmm0
+    inc     r12d
+    jmp     .norm_loop
+.norm_done:
+    add     r14, rbx
+    inc     r13d
+    cmp     r13d, [rsp + 32]
+    jb      .exp_head
+
+    ; ---- 3) zero output, then 4) out += a * V token-major
+    mov     rdi, [rsp + 24]
+    mov     ecx, [rsp + 40]
+    call    zero_f32
+    mov     r14, [rsp + 64]         ; V row cursor
+    mov     r15, [rsp + 80]         ; scores + t*4
+    xor     r13d, r13d              ; t
+.acc_t:
+    mov     r8, r15                 ; scores[h][t] cursor
+    mov     rsi, r14                ; V[t] head cursor
+    mov     r10, [rsp + 24]         ; out head cursor
+    xor     r9d, r9d
+.acc_h:
+    vmovss  xmm0, [r8]
+    mov     rdi, r10
+    mov     ecx, [rsp + 36]
+    call    axpy_f32
+    mov     eax, [rsp + 36]
+    shl     eax, 2
+    add     rsi, rax
+    add     r10, rax
+    mov     eax, [rsp + 44]
+    add     r8, rax
+    inc     r9d
+    cmp     r9d, [rsp + 32]
+    jb      .acc_h
+    mov     eax, [rsp + 40]
+    shl     eax, 2
+    add     r14, rax
+    add     r15, 4
+    inc     r13d
+    cmp     r13d, [rsp + 8]
+    jbe     .acc_t
+
+    add     rsp, 128
     pop     r15
     pop     r14
     pop     r13
@@ -2590,6 +2716,8 @@ _start:
     mov     eax, [L]
     add     eax, [max_new]
     mov     [kv_cap], eax
+    mov     ecx, [n_heads]
+    imul    rax, rcx
     shl     rax, 2
     mov     r13, rax
     ALLOC_SLOT scores, r13

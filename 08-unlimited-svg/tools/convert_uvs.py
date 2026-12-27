@@ -77,7 +77,7 @@ def main():
     ap.add_argument("--in", dest="inp", help=".safetensors file or dir with model.safetensors.index.json")
     ap.add_argument("--out")
     ap.add_argument("--part", default="decoder", choices=["decoder", "vision", "all"])
-    ap.add_argument("--dtype", default="q8_0", choices=["f32", "q8_0", "q4_0", "bf16", "f16"])
+    ap.add_argument("--dtype", default="q8_0", choices=["f32", "q8_0", "q4_0", "q4_0x", "bf16", "f16"])
     ap.add_argument("--keep-1d", default="f32", choices=["f32", "bf16", "f16"],
                     help="storage for 1-D tensors (norms, router is 2-D so it is quantized)")
     ap.add_argument("--synth", help="write a tiny synthetic model instead (no --in needed)")
@@ -99,7 +99,7 @@ def main():
     else:
         files.append(args.inp)
 
-    dtype = {"f32": uvs.F32, "q8_0": uvs.Q8_0, "q4_0": uvs.Q4_0,
+    dtype = {"f32": uvs.F32, "q8_0": uvs.Q8_0, "q4_0": uvs.Q4_0, "q4_0x": uvs.Q4_0X,
              "bf16": uvs.BF16, "f16": uvs.F16}[args.dtype]
     keep1d = {"f32": uvs.F32, "bf16": uvs.BF16, "f16": uvs.F16}[args.keep_1d]
 
@@ -116,9 +116,12 @@ def main():
                 continue
             shape = tuple(int(x) for x in info["shape"])
             d = keep1d if len(shape) == 1 else dtype
-            if name == "model.embed_tokens.weight" and d == uvs.Q4_0:
+            if name == "model.embed_tokens.weight" and d in (uvs.Q4_0, uvs.Q4_0X):
                 d = uvs.Q8_0   # embedding lookup kernel supports f32/q8_0 only
-            if d in (uvs.Q8_0, uvs.Q4_0) and shape[-1] % 32 != 0:
+            if d == uvs.Q4_0X and shape[-1] % 64 != 0:
+                print(f"  note: {name} last dim {shape[-1]} not %64, storing q8_0/f32")
+                d = uvs.Q8_0 if shape[-1] % 32 == 0 else uvs.F32
+            elif d in (uvs.Q8_0, uvs.Q4_0) and shape[-1] % 32 != 0:
                 print(f"  note: {name} last dim {shape[-1]} not %32, storing f32")
                 d = uvs.F32
             plan.append((name, shape, d))
@@ -137,7 +140,7 @@ def main():
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "wb") as out:
-        flags = 1 if any(e[2] in (uvs.Q8_0, uvs.Q4_0) for e in entries) else 0
+        flags = 1 if any(e[2] in (uvs.Q8_0, uvs.Q4_0, uvs.Q4_0X) for e in entries) else 0
         out.write(uvs.HDR.pack(uvs.MAGIC, uvs.VERSION, len(entries), uvs.TABLE_OFF,
                                0, flags, file_size, b"\0" * 24))
         for name, shape, d, o, nb in entries:

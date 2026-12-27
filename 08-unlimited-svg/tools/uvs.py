@@ -39,8 +39,8 @@ ENT = struct.Struct("<72sII4IQQQQ")   # 128 bytes
 ENTRY_SIZE = 128
 TABLE_OFF = 64
 
-F32, F16, BF16, Q8_0, Q4_0 = 0, 1, 2, 3, 4
-DTYPE_NAMES = {0: "f32", 1: "f16", 2: "bf16", 3: "q8_0", 4: "q4_0"}
+F32, F16, BF16, Q8_0, Q4_0, Q4_0X = 0, 1, 2, 3, 4, 5
+DTYPE_NAMES = {0: "f32", 1: "f16", 2: "bf16", 3: "q8_0", 4: "q4_0", 5: "q4_0x"}
 Q8_BLK = 34
 Q4_BLK = 18
 
@@ -115,6 +115,90 @@ def dequant_q4_0(raw, shape):
     return (q * d).reshape(shape)
 
 
+
+def quant_q4_0x(a):
+    """Runtime-packed symmetric 4-bit (Q4_0X), block-128 with optional 64 tail.
+
+    Layout per tensor (SoA): all packed nibble rows first, then all scale rows.
+    Each row is K weights (K % 64 == 0): U = K // 128 full 128-weight units
+    (64 nibble bytes + 2-byte fp16 scale each), plus an optional 64-weight tail
+    (32 nibble bytes + 2-byte fp16 scale).  Nibbles are packed in four 32-weight
+    subblocks of 16 bytes (low nibble = even index); one fp16 scale covers each
+    128-weight unit.  Weight quant:
+    d = fp16(0.88 * amax / 7.5), n = rint(w/d + 7.5) in 0..15,
+    dequant w = d * (n - 7.5).  This is the layout consumed by uvs_gemv_q4_0x.
+    """
+    import numpy as np
+    a = np.ascontiguousarray(a, dtype=np.float32)
+    K = a.shape[-1]
+    assert K % 64 == 0, K
+    R = int(np.prod(a.shape[:-1])) if a.ndim > 1 else 1
+    x = a.reshape(R, K)
+    U = K // 128
+    tail = (K % 128) // 64
+
+    def qblock(mat, nblk):
+        # mat: (n, nblk*32) -> packed nibbles (n, nblk*16), fp16 scale bytes (n, 2)
+        amax = np.abs(mat).max(axis=1)
+        d = (amax * (0.88 / 7.5)).astype(np.float16)
+        df = d.astype(np.float32)
+        inv = np.zeros_like(df)
+        np.divide(1.0, df, out=inv, where=df > 0)
+        q = np.rint(mat * inv[:, None] + 7.5).clip(0, 15).astype(np.uint8)
+        q = q.reshape(-1, nblk, 32)
+        p = q[:, :, 0::2] | (q[:, :, 1::2] << 4)      # (n, nblk, 16)
+        return p.reshape(-1, nblk * 16), d.view(np.uint8).reshape(-1, 2)
+
+    if U:
+        nib, sc = qblock(x[:, :U * 128].reshape(R * U, 128), 4)
+        nib = nib.reshape(R, U * 64)
+        sc = sc.reshape(R, U * 2)
+    else:
+        nib = np.zeros((R, 0), dtype=np.uint8)
+        sc = np.zeros((R, 0), dtype=np.uint8)
+    if tail:
+        tnib, tsc = qblock(x[:, U * 128:].reshape(R, 64), 2)
+        tnib = tnib.reshape(R, 32)
+        tsc = tsc.reshape(R, 2)
+        nib = np.concatenate([nib, tnib], axis=1)
+        sc = np.concatenate([sc, tsc], axis=1)
+    return nib.tobytes() + sc.tobytes()
+
+
+def dequant_q4_0x(raw, shape):
+    import numpy as np
+    K = shape[-1]
+    R = int(np.prod(shape[:-1])) if len(shape) > 1 else 1
+    U = K // 128
+    tail = (K % 128) // 64
+    nib_stride = U * 64 + tail * 32
+    sc_stride = U * 2 + tail * 2
+    buf = np.frombuffer(raw, dtype=np.uint8)
+    nib = buf[:R * nib_stride].reshape(R, nib_stride)
+    sc = buf[R * nib_stride:R * nib_stride + R * sc_stride].reshape(R, sc_stride)
+
+    def unpack(nib_blocks, dvals, nblk):
+        # nib_blocks: (..., nblk, 16) packed, dvals broadcastable to (..., nblk)
+        lo = (nib_blocks & 0x0F).astype(np.float32) - 7.5
+        hi = (nib_blocks >> 4).astype(np.float32) - 7.5
+        q = np.empty(nib_blocks.shape[:-1] + (32,), dtype=np.float32)
+        q[..., 0::2] = lo
+        q[..., 1::2] = hi
+        # dvals shape (...,) -> expand to (..., nblk, 1)
+        return q * np.asarray(dvals, dtype=np.float32)[..., None, None]
+
+    parts = []
+    if U:
+        nb = nib[:, :U * 64].reshape(R, U, 4, 16)
+        sb = sc[:, :U * 2].copy().reshape(R, U, 2).view(np.float16).reshape(R, U).astype(np.float32)
+        parts.append(unpack(nb, sb, 4).reshape(R, U * 128))
+    if tail:
+        tb = nib[:, U * 64:].reshape(R, 1, 2, 16)
+        ts = sc[:, U * 2:].copy().view(np.float16).reshape(R, 1).astype(np.float32)
+        parts.append(unpack(tb, ts, 2).reshape(R, 64))
+    w = np.concatenate(parts, axis=1) if len(parts) > 1 else parts[0]
+    return w.reshape(shape)
+
 def nbytes_for(shape, dtype):
     n = 1
     for s in shape:
@@ -124,6 +208,10 @@ def nbytes_for(shape, dtype):
     if dtype in (F16, BF16):
         return n * 2
     k = shape[-1]
+    if dtype == Q4_0X:
+        assert k % 64 == 0, f"last dim {k} not a multiple of 64 for {DTYPE_NAMES[dtype]}"
+        R = n // k
+        return R * ((k // 128) * 66 + ((k % 128) // 64) * 34)
     assert k % 32 == 0, f"last dim {k} not a multiple of 32 for {DTYPE_NAMES[dtype]}"
     return n // 32 * (Q8_BLK if dtype == Q8_0 else Q4_BLK)
 
@@ -144,6 +232,8 @@ def encode_tensor(a, dtype):
         return quant_q8_0(a)
     if dtype == Q4_0:
         return quant_q4_0(a)
+    if dtype == Q4_0X:
+        return quant_q4_0x(a)
     raise ValueError(dtype)
 
 
@@ -169,7 +259,7 @@ def write_uvs(path, tensors):
         off += len(raw)
     file_size = off
     with open(path, "wb") as f:
-        flags = 1 if any(e[2] in (Q8_0, Q4_0) for e in entries) else 0
+        flags = 1 if any(e[2] in (Q8_0, Q4_0, Q4_0X) for e in entries) else 0
         f.write(HDR.pack(MAGIC, VERSION, len(entries), TABLE_OFF, 0, flags, file_size, b"\0" * 24))
         for name, shape, dtype, o, nb in entries:
             dims = list(shape) + [0] * (4 - len(shape))
@@ -238,6 +328,8 @@ class UVSFile:
             return dequant_q8_0(raw, shape)
         if dtype == Q4_0:
             return dequant_q4_0(raw, shape)
+        if dtype == Q4_0X:
+            return dequant_q4_0x(raw, shape)
         raise ValueError(dtype)
 
     def close(self):

@@ -29,18 +29,22 @@ def build(path, dtype_str="f32"):
     rng = np.random.default_rng(1234)
     c = CFG
     H, V = c["hidden"], c["vocab"]
-    d = {"f32": uvs.F32, "q8_0": uvs.Q8_0, "q4_0": uvs.Q4_0, "f16": uvs.F16, "bf16": uvs.BF16}[dtype_str]
+    d = {"f32": uvs.F32, "q8_0": uvs.Q8_0, "q4_0": uvs.Q4_0, "q4_0x": uvs.Q4_0X,
+         "f16": uvs.F16, "bf16": uvs.BF16}[dtype_str]
     tensors = []
 
     def mat(name, o, i, scale=0.08):
-        tensors.append((name, (rng.standard_normal((o, i)) * scale).astype(np.float32), d))
+        dd = d
+        if dd == uvs.Q4_0X and i % 64 != 0:
+            dd = uvs.Q8_0
+        tensors.append((name, (rng.standard_normal((o, i)) * scale).astype(np.float32), dd))
 
     def norm(name):
         tensors.append((name, (1.0 + 0.05 * rng.standard_normal(H)).astype(np.float32), uvs.F32))
 
     # embedding row lookup supports f32 and q8_0 only -> q4_0 models store the table as q8_0
     d_save = d
-    if d == uvs.Q4_0:
+    if d in (uvs.Q4_0, uvs.Q4_0X):
         d = uvs.Q8_0
     mat("model.embed_tokens.weight", V, H)
     d = d_save

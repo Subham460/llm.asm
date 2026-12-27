@@ -50,6 +50,9 @@ build/tiny-q8.uvs: tools/make_synth.py tools/uvs.py | build
 build/tiny-q4.uvs: tools/make_synth.py tools/uvs.py | build
 	python3 tools/make_synth.py $@ q4_0
 
+build/tiny-q4x.uvs: tools/make_synth.py tools/uvs.py | build
+	python3 tools/make_synth.py $@ q4_0x
+
 test: all bin/ktest
 	python3 tests/ktest.py
 	python3 tests/parity.py build/tiny.uvs
@@ -58,6 +61,8 @@ test: all bin/ktest
 	python3 tests/parity.py build/tiny.uvs --bin bin/decoder
 	python3 tests/parity.py build/tiny-q8.uvs --bin bin/decoder
 	python3 tests/parity.py build/tiny-q4.uvs --bin bin/decoder
+	python3 tests/parity.py build/tiny-q4x.uvs --tol 5e-2
+	python3 tests/parity.py build/tiny-q4x.uvs --bin bin/decoder --tol 5e-2
 	python3 tests/m5test.py
 	@if [ -f "$(TOKJSON)" ]; then \
 	    $(MAKE) build/tokenizer.uvt && python3 tests/toktest.py; \

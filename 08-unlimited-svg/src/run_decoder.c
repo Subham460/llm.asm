@@ -28,6 +28,7 @@
 extern void uvs_gemv_f32(float *out, const float *x, const float *W, uint64_t out_dim, uint64_t in_dim);
 extern void uvs_gemv_q8_0(float *out, const float *x, const void *W, uint64_t out_dim, uint64_t in_dim);
 extern void uvs_gemv_q4_0(float *out, const float *x, const void *W, uint64_t out_dim, uint64_t in_dim);
+extern void uvs_gemv_q4_0x(float *out, const float *x, const void *W, uint64_t out_dim, uint64_t in_dim);
 extern void uvs_rmsnorm(float *out, const float *x, const float *w, uint64_t n, float eps);
 extern void uvs_silu_mul(float *out, const float *gate, const float *up, uint64_t n);
 extern void uvs_add(float *out, const float *a, const float *b, uint64_t n);
@@ -179,6 +180,7 @@ static void matvec(const Tn *w, const float *x, float *y) {
     case 0: uvs_gemv_f32(y, x, (const float *)w->data, w->n[0], w->n[1]); break;
     case 3: uvs_gemv_q8_0(y, x, w->data, w->n[0], w->n[1]); break;
     case 4: uvs_gemv_q4_0(y, x, w->data, w->n[0], w->n[1]); break;
+    case 5: uvs_gemv_q4_0x(y, x, w->data, w->n[0], w->n[1]); break;
     default: die("unsupported weight dtype for matvec");
     }
 }

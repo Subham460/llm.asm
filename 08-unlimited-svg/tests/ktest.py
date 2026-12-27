@@ -14,6 +14,7 @@ x = (rng.standard_normal(64) * 0.5).astype(np.float32)
 W = (rng.standard_normal((17, 64)) * 0.2).astype(np.float32)
 wq8 = uvs.quant_q8_0(W)
 wq4 = uvs.quant_q4_0(W)
+wq4x = uvs.quant_q4_0x(W)
 g = (rng.standard_normal(96) * 1.5).astype(np.float32)
 u = rng.standard_normal(96).astype(np.float32)
 rl = (rng.standard_normal(8) * 1.5).astype(np.float32)
@@ -26,6 +27,7 @@ with open(os.path.join(ROOT, "build", "kt_in.bin"), "wb") as f:
         f.write(a.tobytes())
     f.write(wq8)
     f.write(wq4)
+    f.write(wq4x)
     f.write(g.tobytes())
     f.write(u.tobytes())
     f.write(rl.tobytes())
@@ -41,7 +43,7 @@ def f32(n):
     return a
 
 off = 0
-y_f32 = f32(17); y_q8 = f32(17); y_q4 = f32(17)
+y_f32 = f32(17); y_q8 = f32(17); y_q4 = f32(17); y_q4x = f32(17)
 rms = f32(64); sl = f32(96); sm = f32(8)
 idx = np.frombuffer(b, dtype=np.uint32, count=3, offset=off).copy(); off += 12
 wt = f32(3)
@@ -55,6 +57,13 @@ ref = {}
 ref["gemv_f32"] = (y_f32, W @ x)
 ref["gemv_q8_0"] = (y_q8, uvs.dequant_q8_0(wq8, (17, 64)) @ x)
 ref["gemv_q4_0"] = (y_q4, uvs.dequant_q4_0(wq4, (17, 64)) @ x)
+# q4_0x quantizes activations per 64-weight unit to int8 with amax/127 (no clip)
+def q4x_act(x):
+    amax = float(np.abs(x).max())
+    d = np.float32(amax / 127.0) if amax > 0 else np.float32(1e-8)
+    q = np.rint(x / d).clip(-127, 127)
+    return (q * d).astype(np.float32)
+ref["gemv_q4_0x"] = (y_q4x, uvs.dequant_q4_0x(wq4x, (17, 64)) @ q4x_act(x))
 ref["rmsnorm"] = (rms, x * (1.0 / np.sqrt(np.mean(x * x) + 1e-6)) * W[0])
 ref["silu_mul"] = (sl, (g / (1 + np.exp(-g))) * u)
 ref["softmax"] = (sm, softmax(rl.astype(np.float64)).astype(np.float32))
@@ -72,7 +81,7 @@ for k, (got, exp) in ref.items():
         d = 0.0 if np.array_equal(got, exp) else 9.0
     else:
         d = float(np.abs(got - exp).max())
-    tol = 0.0 if k in ("topk_idx", "argmax") else 2e-3
+    tol = 0.0 if k in ("topk_idx", "argmax") else (2e-3 if k in ("gemv_q4_0x",) else 2e-3)
     p = d <= tol
     ok &= p
     print(f"{'PASS' if p else 'FAIL'} {k:12s} max|diff|={d:.3e}")
